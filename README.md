@@ -1,0 +1,73 @@
+# video-edit-agent
+
+Quick video recaps of every trip, plus a yearly "best of" compilation, built
+with plain `ffmpeg`. Designed for holiday media that lives on a media vault
+(served over NFS) and is edited on a desktop machine, because a low-power
+homeserver CPU can't encode video.
+
+## What it does
+
+- **`recap.sh TRIP_DIR`** turns one trip folder (~100 photos, ~50 clips is the
+  sweet spot) into a single MP4: title card, Ken Burns pans over photos,
+  trimmed clips, music, fades. Output: `TRIP_DIR/<name>-recap.mp4`.
+- It also writes `TRIP_DIR/<name>-manifest.tsv` recording exactly which media
+  was used and which segments were bookmarked as highlights.
+- **`yearly.sh DIR`** finds all manifests under your trips root, re-cuts the
+  bookmarked highlights from the *original* files, adds a card per trip and
+  a year card, and renders one compilation: `2026-recap.mp4`.
+- Output is H.264 + AAC MP4 (`+faststart`), so it plays on TVs and streaming
+  boxes (e.g. MiniDLNA/DLNA clients).
+
+## Requirements
+
+- Linux with `ffmpeg`/`ffprobe` and GNU `awk`, `sort -V`, `find`.
+- On NixOS, run everything inside a shell that has ffmpeg:
+
+  ```console
+  $ nix-shell -p ffmpeg_7-full gawk fontconfig dejavu_fonts
+  ```
+
+  (`ffmpeg_7-full` also decodes HEIC/HEIF phone photos; `dejavu_fonts` +
+  `fontconfig` provide the title-card font.)
+
+## Usage
+
+```console
+# edit plan only — shows which photos/clips get used, no encoding, fast:
+$ ./recap.sh --dry-run /media/trips/2026-portugal
+
+# full recap with a soundtrack:
+$ ./recap.sh -m ~/music/summer.mp3 /media/trips/2026-portugal
+
+# another trip in a calmer style:
+$ ./recap.sh -s chronicle /media/trips/2026-november-citytrip
+
+# at the end of the year:
+$ ./yearly.sh --dry-run -y 2026 -m ~/music/best-of.mp3 /media/trips
+$ ./yearly.sh -y 2026 -m ~/music/best-of.mp3 /media/trips
+```
+
+## Styles
+
+| Style        | Feel                                  | Length for 60 photos + 25 clips |
+|--------------|---------------------------------------|---------------------------------|
+| `montage`    | fast, punchy (default)                | ~1 min 40 s                      |
+| `chronicle`  | slower, chronological storytelling    | ~6 min                          |
+| `slideshow`  | photo-forward, gentle motion          | ~7 min                          |
+
+Copy a file from `styles/` and tweak it to make your own style; pass it with
+`-s <name>`.
+
+## Notes
+
+- Media is picked in camera-name order (`sort -V`, so `IMG_0001…IMG_0500`
+  stays chronological) and sampled down evenly if a folder exceeds the
+  style's caps. Photos and clips are interleaved proportionally.
+- Music loops automatically if shorter than the video; with `-m` omitted the
+  recap is silent (a silent AAC track is still written, so TVs stay happy).
+- Re-running a trip regenerates the recap and its manifest; `yearly.sh`
+  always cuts from the original files, so deleting a recap does not lose the
+  yearly material.
+- Everything renders with software encoding (`libx264`). Expect roughly
+  real-time to a few times real-time on a desktop CPU; a 2-minute recap is
+  a coffee-break job, not an overnight one.
