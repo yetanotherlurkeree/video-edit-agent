@@ -1,4 +1,4 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -12,11 +12,10 @@ pub struct GrayProxy {
 
 impl GrayProxy {
     pub fn frame_count(&self) -> usize {
-        if self.width * self.height == 0 {
-            0
-        } else {
-            self.frames.len() / (self.width * self.height)
-        }
+        self.frames
+            .len()
+            .checked_div(self.width * self.height)
+            .unwrap_or(0)
     }
 
     pub fn frame(&self, index: usize) -> &[u8] {
@@ -67,9 +66,7 @@ pub fn decode_gray_proxy(
     filters.push(format!(
         "scale={width}:{height}:force_original_aspect_ratio=decrease"
     ));
-    filters.push(format!(
-        "pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black"
-    ));
+    filters.push(format!("pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black"));
     filters.push("format=gray".into());
     if fps.is_none() {
         args.push("-frames:v".into());
@@ -108,7 +105,8 @@ pub fn decode_pcm_mono(path: &Path, sample_rate: u32) -> Result<Vec<f32>> {
     ];
     let bytes = run_ffmpeg_capture(&args)?;
     let samples: Vec<f32> = bytes
-        .chunks_exact(4)
+        .chunks(4)
+        .filter(|chunk| chunk.len() == 4)
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect();
     Ok(samples)

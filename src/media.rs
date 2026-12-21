@@ -1,10 +1,12 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub const PHOTO_EXTS: &[&str] = &["jpg", "jpeg", "png", "tif", "tiff", "webp", "bmp", "heic", "heif"];
+pub const PHOTO_EXTS: &[&str] = &[
+    "jpg", "jpeg", "png", "tif", "tiff", "webp", "bmp", "heic", "heif",
+];
 pub const CLIP_EXTS: &[&str] = &[
     "mp4", "mov", "mkv", "webm", "avi", "m4v", "3gp", "3g2", "mpg", "mpeg", "mts", "m2ts", "mod",
     "ts",
@@ -71,8 +73,8 @@ pub fn scan_inputs(inputs: &[PathBuf]) -> Result<Vec<PathBuf>> {
 }
 
 fn collect_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
-    let entries = std::fs::read_dir(dir)
-        .with_context(|| format!("reading directory {}", dir.display()))?;
+    let entries =
+        std::fs::read_dir(dir).with_context(|| format!("reading directory {}", dir.display()))?;
     for entry in entries {
         let entry = entry?;
         let path = entry.path();
@@ -94,7 +96,14 @@ pub fn probe_media(path: &Path) -> Result<MediaItem> {
     let kind = kind_for_path(path)
         .with_context(|| format!("unsupported media type: {}", path.display()))?;
     let output = Command::new("ffprobe")
-        .args(["-v", "error", "-print_format", "json", "-show_format", "-show_streams"])
+        .args([
+            "-v",
+            "error",
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_streams",
+        ])
         .arg(path)
         .output()
         .with_context(|| format!("running ffprobe on {}", path.display()))?;
@@ -128,7 +137,11 @@ pub fn probe_media(path: &Path) -> Result<MediaItem> {
     Ok(MediaItem {
         path: path.to_path_buf(),
         kind,
-        duration: if kind == MediaKind::Photo { 0.0 } else { duration },
+        duration: if kind == MediaKind::Photo {
+            0.0
+        } else {
+            duration
+        },
         width,
         height,
     })
@@ -166,10 +179,7 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
                 if ca.is_ascii_digit() && cb.is_ascii_digit() {
                     let na = take_number(&mut a_chars);
                     let nb = take_number(&mut b_chars);
-                    let cmp = na
-                        .len()
-                        .cmp(&nb.len())
-                        .then_with(|| na.cmp(&nb));
+                    let cmp = na.len().cmp(&nb.len()).then_with(|| na.cmp(&nb));
                     if cmp != Ordering::Equal {
                         return cmp;
                     }

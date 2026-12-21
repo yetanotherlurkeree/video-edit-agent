@@ -33,7 +33,7 @@ to stay usable on slow machines.
 
 ### Install
 
-Requirements: Rust ≥ 1.85 (edition 2024) and `ffmpeg`/`ffprobe` on PATH.
+Requirements: Rust ≥ 1.88 (required by `ratatui 0.30`) and `ffmpeg`/`ffprobe` on PATH.
 A font (DejaVu) is only needed for title cards.
 
 **NixOS / Nix**
@@ -55,7 +55,7 @@ $ cargo build --release
 **Debian/Ubuntu, Fedora, Arch, other distros**
 
 ```console
-# install cargo/rustc (≥ 1.85, use rustup if your distro is older) + ffmpeg
+# install cargo/rustc (≥ 1.88, use rustup if your distro is older) + ffmpeg
 $ cargo build --release
 $ install -Dm755 target/release/videorecap ~/.local/bin/videorecap
 ```
@@ -88,6 +88,34 @@ $ videorecap styles
 Inputs may be directories (searched recursively) and/or individual files, in
 any mix. Output defaults to `<dir>/<name>-recap.mp4` for a single directory,
 else `./recap.mp4`. Output is H.264 + AAC MP4 with `+faststart`.
+
+### Optional Mistral AI direction
+
+Local analysis remains the default. To let a Mistral model choose and order the
+highlight candidates, copy `videorecap.conf.example` to `videorecap.conf`, set
+`AI_ENABLED=true`, and provide the API key through an environment variable:
+
+```console
+$ cp videorecap.conf.example videorecap.conf
+$ export MISTRAL_API_KEY='your-key-here'
+$ videorecap --config videorecap.conf -m ~/music/summer.mp3 ~/media/trips
+```
+
+The same `--config` option works with `--tui` and `--dry-run`. The model receives
+only candidate filenames, timestamps, durations, local scores, and analysis
+signals (motion, audio energy, sharpness, and luma). **Photos, videos, and audio
+are not uploaded.** `AI_MAX_CANDIDATES` limits the candidate list per media type
+to control latency and token usage.
+
+For `montage` (score ordering), the returned order is used for selection and
+sequencing. For `chronicle` and `slideshow`, Mistral selects candidates but the
+style keeps chronological ordering. Missing API keys, network errors, invalid
+JSON, and unknown candidate IDs produce a warning and fall back to the local
+selection. The plan report shows whether AI was applied or the fallback was used.
+
+Config keys: `AI_ENABLED`, `AI_PROVIDER=mistral`, `AI_MODEL`, `AI_API_KEY_ENV`,
+`AI_ENDPOINT`, `AI_TIMEOUT_SECS`, and `AI_MAX_CANDIDATES`. Use `AI_API_KEY_ENV`
+rather than putting a key directly in the config file.
 
 ### Slow-machine tuning
 

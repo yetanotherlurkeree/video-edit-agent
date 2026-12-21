@@ -1,11 +1,13 @@
+use crate::ai::{self, AiCandidate, AiConfig};
 use crate::analysis::{
-    analyze_items, score_clip_windows, select_highlight_windows, ClipAnalysis, PhotoAnalysis,
-    ScoredWindow,
+    ClipAnalysis, PhotoAnalysis, ScoredWindow, analyze_items, score_clip_windows,
+    select_highlight_windows,
 };
 use crate::beats::BeatGrid;
-use crate::media::{natural_cmp, MediaItem};
+use crate::media::{MediaItem, natural_cmp};
 use crate::style::{SegmentOrder, StyleConfig};
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -43,11 +45,13 @@ pub struct EditPlan {
     pub beat_grid: Option<BeatGrid>,
     pub style: StyleConfig,
     pub title: Option<String>,
+    pub ai_status: String,
     pub warnings: Vec<String>,
 }
 
 pub struct PlanRequest {
     pub items: Vec<MediaItem>,
+    pub ai: AiConfig,
     pub style: StyleConfig,
     pub music: Option<PathBuf>,
     pub beat_grid: Option<BeatGrid>,
@@ -61,6 +65,49 @@ pub struct PlanRequest {
 enum SelectedItem {
     Photo(PhotoAnalysis),
     Clip(ScoredWindow),
+}
+
+#[derive(Clone)]
+struct CandidateItem {
+    id: String,
+    item: SelectedItem,
+}
+
+impl CandidateItem {
+    fn to_ai_candidate(&self, clips: &[ClipAnalysis]) -> AiCandidate {
+        match &self.item {
+            SelectedItem::Photo(photo) => AiCandidate {
+                id: self.id.clone(),
+                kind: "photo".to_string(),
+                file: media_file_name(&photo.item.path),
+                start_seconds: 0.0,
+                duration_seconds: 0.0,
+                local_score: photo.score,
+                motion: None,
+                audio_energy: None,
+                sharpness: Some(photo.normalized_sharpness),
+                luma: Some(photo.luma),
+            },
+            SelectedItem::Clip(window) => AiCandidate {
+                id: self.id.clone(),
+                kind: "clip".to_string(),
+                file: media_file_name(&clips[window.clip_index].item.path),
+                start_seconds: window.start,
+                duration_seconds: window.duration,
+                local_score: window.score,
+                motion: Some(window.motion),
+                audio_energy: Some(window.audio_energy),
+                sharpness: Some(window.sharpness),
+                luma: Some(window.luma),
+            },
+        }
+    }
+}
+
+fn media_file_name(path: &std::path::Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
 }
 
 impl SelectedItem {
@@ -107,7 +154,9 @@ pub fn build_plan(request: PlanRequest) -> Result<EditPlan> {
 
     let target = match request.target_duration {
         Some(t) => t.clamp(30.0, 900.0),
-        None => style.default_duration.clamp(style.min_duration, style.max_duration),
+        None => style
+            .default_duration
+            .clamp(style.min_duration, style.max_duration),
     };
 
     let title_d = if request.title.is_some() {
@@ -135,22 +184,80 @@ pub fn build_plan(request: PlanRequest) -> Result<EditPlan> {
         bail!("could not select any segments from the analysed media");
     }
 
-    photos.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
-    let selected_photos: Vec<SelectedItem> = photos
+    photos.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let photo_candidates: Vec<CandidateItem> = photos
         .iter()
-        .take(n_photos)
-        .cloned()
-        .map(SelectedItem::Photo)
+        .enumerate()
+        .map(|(index, photo)| CandidateItem {
+            id: format!("p{index}"),
+            item: SelectedItem::Photo(photo.clone()),
+        })
         .collect();
-    let selected_windows = select_highlight_windows(windows, style.max_highlights_per_clip, n_clips);
-    let selected_clips: Vec<SelectedItem> = selected_windows
+    let selected_windows =
+        select_highlight_windows(windows, style.max_highlights_per_clip, usize::MAX);
+    let clip_candidates: Vec<CandidateItem> = selected_windows
         .iter()
-        .cloned()
-        .map(SelectedItem::Clip)
+        .enumerate()
+        .map(|(index, window)| CandidateItem {
+            id: format!("c{index}"),
+            item: SelectedItem::Clip(window.clone()),
+        })
         .collect();
 
-    let ordered_photos = order_items(selected_photos, style.order);
-    let ordered_clips = order_items(selected_clips, style.order);
+    let ai_candidates: Vec<AiCandidate> = photo_candidates
+        .iter()
+        .take(request.ai.max_candidates)
+        .chain(clip_candidates.iter().take(request.ai.max_candidates))
+        .map(|candidate| candidate.to_ai_candidate(&clips))
+        .collect();
+    let ai_selection = if request.ai.enabled {
+        match ai::choose_candidates(
+            &request.ai,
+            &ai_candidates,
+            n_photos,
+            n_clips,
+            &style.name,
+            style.order == SegmentOrder::Chronological,
+        ) {
+            Ok(selection) => selection,
+            Err(err) => {
+                warnings.push(format!("Mistral AI failed; using local selection: {err:#}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let ai_ordered = ai_selection.is_some() && style.order == SegmentOrder::Score;
+    let selected_photos = choose_items(
+        &photo_candidates,
+        n_photos,
+        ai_selection
+            .as_ref()
+            .map(|selection| selection.photos.as_slice()),
+    );
+    let selected_clips = choose_items(
+        &clip_candidates,
+        n_clips,
+        ai_selection
+            .as_ref()
+            .map(|selection| selection.clips.as_slice()),
+    );
+
+    let ordered_photos = if ai_ordered {
+        selected_photos
+    } else {
+        order_items(selected_photos, style.order)
+    };
+    let ordered_clips = if ai_ordered {
+        selected_clips
+    } else {
+        order_items(selected_clips, style.order)
+    };
     let sequenced = interleave(ordered_photos, ordered_clips);
 
     let mut segments = Vec::new();
@@ -203,15 +310,55 @@ pub fn build_plan(request: PlanRequest) -> Result<EditPlan> {
         bail!("plan is empty after fitting segments to source durations");
     }
     let total_duration = segments.iter().map(|s| s.duration).sum();
+    let ai_status = if !request.ai.enabled {
+        "disabled".to_string()
+    } else if ai_selection.is_some() {
+        format!("Mistral {} (selection applied)", request.ai.model)
+    } else {
+        format!("Mistral {} (local fallback)", request.ai.model)
+    };
     Ok(EditPlan {
         segments,
         total_duration,
+        ai_status,
         music: request.music,
         beat_grid: grid,
         style,
         title: request.title,
         warnings,
     })
+}
+
+fn choose_items(
+    candidates: &[CandidateItem],
+    count: usize,
+    preferred_ids: Option<&[String]>,
+) -> Vec<SelectedItem> {
+    let mut selected = Vec::new();
+    let mut used = HashSet::new();
+    if let Some(ids) = preferred_ids {
+        for id in ids {
+            if selected.len() >= count {
+                break;
+            }
+            if let Some(candidate) = candidates
+                .iter()
+                .find(|candidate| candidate.id == *id)
+                .filter(|candidate| used.insert(candidate.id.clone()))
+            {
+                selected.push(candidate.item.clone());
+            }
+        }
+    }
+    for candidate in candidates {
+        if selected.len() >= count {
+            break;
+        }
+        if used.insert(candidate.id.clone()) {
+            selected.push(candidate.item.clone());
+        }
+    }
+    selected
 }
 
 fn fit_clip_window(
@@ -252,10 +399,7 @@ fn order_items(mut items: Vec<SelectedItem>, order: SegmentOrder) -> Vec<Selecte
     items
 }
 
-fn interleave(
-    photos: Vec<SelectedItem>,
-    clips: Vec<SelectedItem>,
-) -> Vec<SelectedItem> {
+fn interleave(photos: Vec<SelectedItem>, clips: Vec<SelectedItem>) -> Vec<SelectedItem> {
     let np = photos.len();
     let nc = clips.len();
     let mut result = Vec::with_capacity(np + nc);
@@ -280,7 +424,13 @@ fn interleave(
 }
 
 pub fn print_plan(plan: &EditPlan) {
-    println!("Style     : {} ({} segments, {:.0}s)", plan.style.name, plan.segments.len(), plan.total_duration);
+    println!(
+        "Style     : {} ({} segments, {:.0}s)",
+        plan.style.name,
+        plan.segments.len(),
+        plan.total_duration
+    );
+    println!("AI        : {}", plan.ai_status);
     if let Some(g) = &plan.beat_grid {
         println!(
             "Beat grid : {:.1} BPM, period {:.3}s, offset {:.3}s (confidence {:.2})",
@@ -293,10 +443,7 @@ pub fn print_plan(plan: &EditPlan) {
     if let Some(t) = &plan.title {
         println!("Title     : {t}");
     }
-    println!(
-        "{:<8} {:<8} {:<8} {:<7} {}",
-        "TYPE", "IN", "DUR", "SCORE", "FILE"
-    );
+    println!("{:<8} {:<8} {:<8} {:<7} FILE", "TYPE", "IN", "DUR", "SCORE");
     for segment in &plan.segments {
         let file = segment
             .source

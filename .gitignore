@@ -1,5 +1,6 @@
 *-recap.mp4
 recap.mp4
+videorecap.conf
 *-manifest.tsv
 test-media/
 *.log

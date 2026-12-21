@@ -1,6 +1,6 @@
 use crate::plan::{EditPlan, PlannedKind, PlannedSegment};
 use crate::style::StyleConfig;
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -59,7 +59,12 @@ fn run_ffmpeg(args: &[String]) -> Result<()> {
 }
 
 fn base_args() -> Vec<String> {
-    vec!["-hide_banner".into(), "-loglevel".into(), "error".into(), "-y".into()]
+    vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-y".into(),
+    ]
 }
 
 pub fn render_plan(plan: &EditPlan, out: &Path, options: &RenderOptions) -> Result<()> {
@@ -72,31 +77,40 @@ pub fn render_plan(plan: &EditPlan, out: &Path, options: &RenderOptions) -> Resu
     let segments = &plan.segments;
     let work_path = work.path.clone();
 
-    eprintln!("rendering {total} segments with {} job(s)...", options.jobs.max(1));
+    eprintln!(
+        "rendering {total} segments with {} job(s)...",
+        options.jobs.max(1)
+    );
     std::thread::scope(|scope| {
         for _ in 0..options.jobs.max(1) {
             let errors = Arc::clone(&errors);
             let work_path = work_path.clone();
             let next = &next;
             let done = &done;
-            scope.spawn(move || loop {
-                let index = next.fetch_add(1, Ordering::SeqCst);
-                if index >= total {
-                    break;
+            scope.spawn(move || {
+                loop {
+                    let index = next.fetch_add(1, Ordering::SeqCst);
+                    if index >= total {
+                        break;
+                    }
+                    let segment = &segments[index];
+                    let seg_path = work_path.join("segments").join(format!("{index:04}.mp4"));
+                    let result = render_segment(
+                        segment,
+                        &seg_path,
+                        style,
+                        plan.title.as_deref(),
+                        options.encoder_threads,
+                    );
+                    if let Err(err) = result {
+                        errors
+                            .lock()
+                            .unwrap()
+                            .push(format!("{}: {err:#}", segment_source_label(segment)));
+                    }
+                    let finished = done.fetch_add(1, Ordering::SeqCst) + 1;
+                    eprintln!("  [{finished}/{total}] {}", segment_source_label(segment));
                 }
-                let segment = &segments[index];
-                let seg_path = work_path
-                    .join("segments")
-                    .join(format!("{index:04}.mp4"));
-                let result = render_segment(segment, &seg_path, style, plan.title.as_deref(), options.encoder_threads);
-                if let Err(err) = result {
-                    errors
-                        .lock()
-                        .unwrap()
-                        .push(format!("{}: {err:#}", segment_source_label(segment)));
-                }
-                let finished = done.fetch_add(1, Ordering::SeqCst) + 1;
-                eprintln!("  [{finished}/{total}] {}", segment_source_label(segment));
             });
         }
     });
@@ -130,14 +144,17 @@ pub fn render_plan(plan: &EditPlan, out: &Path, options: &RenderOptions) -> Resu
         .segments
         .iter()
         .enumerate()
-        .filter(|(i, _)| work.path.join("segments").join(format!("{i:04}.mp4")).is_file())
+        .filter(|(i, _)| {
+            work.path
+                .join("segments")
+                .join(format!("{i:04}.mp4"))
+                .is_file()
+        })
         .map(|(_, s)| s.duration)
         .sum();
 
-    if let Some(parent) = out.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
+    if let Some(parent) = out.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
     }
 
     if options.final_encode {
@@ -192,9 +209,13 @@ fn render_segment(
     encoder_threads: u32,
 ) -> Result<()> {
     match segment.kind {
-        PlannedKind::Title => {
-            render_title_segment(title.unwrap_or(""), out, segment.duration, style, encoder_threads)
-        }
+        PlannedKind::Title => render_title_segment(
+            title.unwrap_or(""),
+            out,
+            segment.duration,
+            style,
+            encoder_threads,
+        ),
         PlannedKind::Photo => render_photo_segment(segment, out, style, encoder_threads),
         PlannedKind::Clip => render_clip_segment(segment, out, style, encoder_threads),
     }
@@ -403,7 +424,7 @@ fn finish_reencode(plan: &EditPlan, list: &Path, out: &Path, total: f64) -> Resu
         "-i".into(),
         list.to_string_lossy().into_owned(),
     ]);
-    let filter; 
+    let filter;
     match &plan.music {
         Some(music) => {
             let offset = plan.beat_grid.as_ref().map(|g| g.offset).unwrap_or(0.0);
@@ -434,9 +455,8 @@ fn finish_reencode(plan: &EditPlan, list: &Path, out: &Path, total: f64) -> Resu
                 "-i".into(),
                 "anullsrc=r=48000:cl=stereo".into(),
             ]);
-            filter = format!(
-                "[0:v]fade=t=in:d=0.5,fade=t=out:st={fade_out:.2}:d=1.0,format=yuv420p[v]"
-            );
+            filter =
+                format!("[0:v]fade=t=in:d=0.5,fade=t=out:st={fade_out:.2}:d=1.0,format=yuv420p[v]");
             args.extend([
                 "-filter_complex".into(),
                 filter,

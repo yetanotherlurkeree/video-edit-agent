@@ -1,3 +1,4 @@
+mod ai;
 mod analysis;
 mod beats;
 mod media;
@@ -7,7 +8,7 @@ mod render;
 mod style;
 mod tui;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
@@ -15,7 +16,7 @@ use std::path::PathBuf;
 #[command(
     name = "videorecap",
     version,
-    about = "Beat-matched photo/video recap compiler with smart on-device analysis (no AI model needed)"
+    about = "Beat-matched photo/video recap compiler with local analysis and optional Mistral AI direction"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -43,6 +44,10 @@ struct Cli {
     /// Optional title card text
     #[arg(short, long)]
     title: Option<String>,
+
+    /// Config file with optional Mistral AI settings (see videorecap.conf.example)
+    #[arg(long)]
+    config: Option<PathBuf>,
 
     /// Open the interactive terminal UI to select media, music and options
     #[arg(long)]
@@ -169,6 +174,10 @@ fn main() -> Result<()> {
 }
 
 fn run(cli: Cli) -> Result<()> {
+    let ai_config = match &cli.config {
+        Some(path) => ai::AiConfig::from_file(path)?,
+        None => ai::AiConfig::default(),
+    };
     if cli.inputs.is_empty() {
         bail!("no inputs given (pass files/directories, or use --tui)");
     }
@@ -188,23 +197,22 @@ fn run(cli: Cli) -> Result<()> {
     }
 
     let music = cli.music.clone();
-    if let Some(m) = &music {
-        if !m.is_file() {
-            bail!("music file not found: {}", m.display());
-        }
+    if let Some(m) = music.as_ref().filter(|m| !m.is_file()) {
+        bail!("music file not found: {}", m.display());
     }
-    let beat_grid = if music.is_some() && !cli.no_beat_snap {
-        let grid = beats::detect_beats_in_file(music.as_ref().unwrap())?;
-        match &grid {
-            Some(g) => eprintln!(
-                "detected {:.1} BPM (period {:.3}s, offset {:.3}s, confidence {:.2})",
-                g.bpm, g.period, g.offset, g.confidence
-            ),
-            None => eprintln!("no clear beat detected; using fixed segment durations"),
+    let beat_grid = match music.as_ref() {
+        Some(music_path) if !cli.no_beat_snap => {
+            let grid = beats::detect_beats_in_file(music_path)?;
+            match &grid {
+                Some(g) => eprintln!(
+                    "detected {:.1} BPM (period {:.3}s, offset {:.3}s, confidence {:.2})",
+                    g.bpm, g.period, g.offset, g.confidence
+                ),
+                None => eprintln!("no clear beat detected; using fixed segment durations"),
+            }
+            grid
         }
-        grid
-    } else {
-        None
+        _ => None,
     };
 
     let output = cli
@@ -214,6 +222,7 @@ fn run(cli: Cli) -> Result<()> {
 
     let edit_plan = plan::build_plan(plan::PlanRequest {
         items,
+        ai: ai_config,
         style: style_config,
         music,
         beat_grid,

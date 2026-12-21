@@ -1,5 +1,5 @@
 use crate::media::{MediaItem, MediaKind};
-use crate::proxy::{decode_gray_proxy, decode_pcm_mono, GrayProxy};
+use crate::proxy::{GrayProxy, decode_gray_proxy, decode_pcm_mono};
 use crate::style::StyleConfig;
 use anyhow::Result;
 
@@ -25,6 +25,7 @@ pub struct ClipAnalysis {
 pub struct PhotoAnalysis {
     pub item: MediaItem,
     pub sharpness: f64,
+    pub normalized_sharpness: f64,
     pub luma: f64,
     pub score: f64,
 }
@@ -35,6 +36,10 @@ pub struct ScoredWindow {
     pub start: f64,
     pub duration: f64,
     pub score: f64,
+    pub motion: f64,
+    pub audio_energy: f64,
+    pub sharpness: f64,
+    pub luma: f64,
 }
 
 pub fn compute_frame_features(proxy: &GrayProxy) -> FrameFeatures {
@@ -115,11 +120,7 @@ fn laplacian_energy(frame: &[u8], w: usize, h: usize) -> f64 {
         }
         y += y_step;
     }
-    if n == 0 {
-        0.0
-    } else {
-        sum / n as f64
-    }
+    if n == 0 { 0.0 } else { sum / n as f64 }
 }
 
 pub fn compute_audio_energy(pcm: &[f32], sample_rate: u32, window: f64) -> Vec<f64> {
@@ -166,6 +167,7 @@ pub fn analyze_photo(item: &MediaItem, style: &StyleConfig) -> Result<PhotoAnaly
     Ok(PhotoAnalysis {
         item: item.clone(),
         sharpness,
+        normalized_sharpness: 0.0,
         luma,
         score: 0.0,
     })
@@ -205,6 +207,7 @@ pub fn score_photo(photo: &mut PhotoAnalysis, all_sharpness: &[f64]) {
         }
     };
     let sharp = (photo.sharpness / scale).min(1.5);
+    photo.normalized_sharpness = sharp;
     photo.score = sharp - exposure_penalty(photo.luma);
 }
 
@@ -220,10 +223,7 @@ fn slice_average(values: &[f64], from: usize, to: usize) -> f64 {
     values[lo..hi].iter().sum::<f64>() / (hi - lo) as f64
 }
 
-pub fn score_clip_windows(
-    analyses: &[ClipAnalysis],
-    style: &StyleConfig,
-) -> Vec<ScoredWindow> {
+pub fn score_clip_windows(analyses: &[ClipAnalysis], style: &StyleConfig) -> Vec<ScoredWindow> {
     let mut windows = Vec::new();
     for (clip_index, analysis) in analyses.iter().enumerate() {
         let motion = normalized(&analysis.frames.motion);
@@ -233,7 +233,10 @@ pub fn score_clip_windows(
         if frame_count == 0 {
             continue;
         }
-        let duration = analysis.item.duration.max(frame_count as f64 / analysis.fps);
+        let duration = analysis
+            .item
+            .duration
+            .max(frame_count as f64 / analysis.fps);
         let mut start = 0.0;
         while start + style.window_sec <= duration + 1e-6 {
             let end = (start + style.window_sec).min(duration);
@@ -267,6 +270,10 @@ pub fn score_clip_windows(
                 start,
                 duration: end - start,
                 score,
+                motion: motion_avg,
+                audio_energy: audio_avg,
+                sharpness: sharp_avg,
+                luma: luma_avg,
             });
             start += style.window_step;
         }
@@ -279,7 +286,11 @@ pub fn select_highlight_windows(
     max_per_clip: usize,
     limit: usize,
 ) -> Vec<ScoredWindow> {
-    windows.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+    windows.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
     let mut per_clip = std::collections::HashMap::<usize, usize>::new();
     let mut chosen: Vec<ScoredWindow> = Vec::new();
     'outer: for window in windows {

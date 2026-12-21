@@ -45,8 +45,8 @@ fn build_onset_envelope(pcm: &[f32], sample_rate: u32) -> OnsetEnvelope {
     let mut pos = 0usize;
     while pos + frame <= pcm.len() {
         let chunk = &pcm[pos..pos + frame];
-        let energy: f64 = chunk.iter().map(|&s| (s as f64) * (s as f64)).sum::<f64>()
-            / chunk.len() as f64;
+        let energy: f64 =
+            chunk.iter().map(|&s| (s as f64) * (s as f64)).sum::<f64>() / chunk.len() as f64;
         energies.push(energy.ln_1p());
         pos += hop;
     }
@@ -107,7 +107,7 @@ pub fn detect_beats(pcm: &[f32], sample_rate: u32) -> Option<BeatGrid> {
         return None;
     }
     let min_period = 60.0 / 180.0;
-    let max_period = 60.0 / 60.0;
+    let max_period = 1.0;
     let min_lag = (min_period * envelope.frame_rate).floor() as usize;
     let max_lag = (max_period * envelope.frame_rate).ceil() as usize;
     if max_lag >= values.len() / 2 {

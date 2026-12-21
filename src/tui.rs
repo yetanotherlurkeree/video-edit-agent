@@ -1,6 +1,6 @@
+use crate::Cli;
 use crate::media::{self, MediaKind};
 use crate::style::StyleConfig;
-use crate::Cli;
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEvent};
 use ratatui::layout::{Constraint, Direction, Layout};
@@ -218,6 +218,7 @@ impl Finished {
             duration: Some(self.duration),
             title: self.title,
             tui: false,
+            config: cli.config.clone(),
             dry_run: cli.dry_run,
             jobs: cli.jobs,
             no_beat_snap: cli.no_beat_snap,
@@ -401,8 +402,12 @@ fn draw(frame: &mut ratatui::Frame, app: &App) {
     let hint = match app.screen {
         Screen::Input => "type one or more files/directories, Enter = scan, Esc = quit",
         Screen::Media => "up/down = move, space = include/exclude, a = all, Enter = next, q = quit",
-        Screen::Music => "type music path (empty = silent), b = detect beats, Enter = next, Esc = back",
-        Screen::Options => "up/down = row, left/right = adjust, type = edit text, Enter on Render = build, q = quit",
+        Screen::Music => {
+            "type music path (empty = silent), b = detect beats, Enter = next, Esc = back"
+        }
+        Screen::Options => {
+            "up/down = row, left/right = adjust, type = edit text, Enter on Render = build, q = quit"
+        }
     };
     let message = if app.message.is_empty() {
         hint.to_string()
@@ -477,9 +482,18 @@ fn draw_music(frame: &mut ratatui::Frame, app: &App, area: ratatui::layout::Rect
 
 fn draw_options(frame: &mut ratatui::Frame, app: &App, area: ratatui::layout::Rect) {
     let rows = [
-        (OptionRow::Style, format!("Style    : {}", StyleConfig::names()[app.style_index])),
-        (OptionRow::Duration, format!("Duration : {:.0}s", app.duration)),
-        (OptionRow::Output, format!("Output   : {}", app.output_buffer)),
+        (
+            OptionRow::Style,
+            format!("Style    : {}", StyleConfig::names()[app.style_index]),
+        ),
+        (
+            OptionRow::Duration,
+            format!("Duration : {:.0}s", app.duration),
+        ),
+        (
+            OptionRow::Output,
+            format!("Output   : {}", app.output_buffer),
+        ),
         (OptionRow::Title, format!("Title    : {}", app.title_buffer)),
         (OptionRow::Render, "[ Render recap ]".to_string()),
     ];

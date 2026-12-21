@@ -1,4 +1,4 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use std::path::Path;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -113,11 +113,12 @@ impl StyleConfig {
             return Self::from_conf_file(path);
         }
         let mut search_dirs = vec![Path::new("styles").to_path_buf()];
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
-                search_dirs.push(dir.join("styles"));
-                search_dirs.push(dir.join("../share/videorecap/styles"));
-            }
+        if let Some(dir) = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|parent| parent.to_path_buf()))
+        {
+            search_dirs.push(dir.join("styles"));
+            search_dirs.push(dir.join("../share/videorecap/styles"));
         }
         for dir in search_dirs {
             let candidate = dir.join(format!("{spec}.conf"));
