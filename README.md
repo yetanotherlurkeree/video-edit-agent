@@ -5,7 +5,40 @@ with plain `ffmpeg`. Designed for holiday media that lives on a media vault
 (served over NFS) and is edited on a desktop machine, because a low-power
 homeserver CPU can't encode video.
 
-## What it does
+## DupeScope duplicate file dashboard
+
+DupeScope is a standalone, local duplicate-file finder with a browser dashboard.
+It requires Python 3.10+ and uses only the standard library—no install, account,
+cloud service, or external JavaScript dependencies.
+
+```console
+$ python3 -m duplicate_finder --open
+# Or choose a different loopback port:
+$ python3 -m duplicate_finder --port 9000
+```
+
+Open `http://127.0.0.1:8765` if the browser does not open automatically. Add one
+or more absolute folder paths and start the scan. The server binds only to
+`127.0.0.1`; files never leave the computer.
+
+- Size and broad file type identify candidates; SHA-256 confirms exact content
+  matches. Unique-size files are not hashed.
+- Live progress separates folder discovery from checksum verification.
+- The dashboard summarizes total data, duplicate data, reclaimable space, file
+  types, and the largest storage locations. Duplicate groups support search,
+  filters, sorting, and pagination for large scans.
+- Images, audio, video, PDFs, and text files have inline previews.
+- Select the copy to keep in each group, then review the exact permanent
+  deletion list. Deletion requires explicit confirmation and revalidates file
+  metadata and checksums; changed files are not removed.
+
+Run the duplicate-finder tests with:
+
+```console
+$ python3 -m unittest discover -s tests -v
+```
+
+## Video recap tools
 
 - **`recap.sh TRIP_DIR`** turns one trip folder (~100 photos, ~50 clips is the
   sweet spot) into a single MP4: title card, Ken Burns pans over photos,

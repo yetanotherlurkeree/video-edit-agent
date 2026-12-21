@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>DupeScope — Local duplicate file finder</title>
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/styles.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <svg class="svg-sprite" aria-hidden="true">
+    <symbol id="i-grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="3" width="7" height="7" rx="2"/><rect x="3" y="14" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></symbol>
+    <symbol id="i-map" viewBox="0 0 24 24"><path d="m3 6 6-3 6 3 6-3v15l-6 3-6-3-6 3zM9 3v15M15 6v15"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></symbol>
+    <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18M8 6V4h8v2M19 6l-1 15H6L5 6M10 10v7M14 10v7"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
+    <symbol id="i-file" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zM14 2v6h6M8 13h8M8 17h6"/></symbol>
+    <symbol id="i-image" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></symbol>
+    <symbol id="i-video" viewBox="0 0 24 24"><rect x="3" y="5" width="14" height="14" rx="2"/><path d="m17 10 4-2v8l-4-2z"/></symbol>
+    <symbol id="i-audio" viewBox="0 0 24 24"><path d="M9 18V5l11-2v13M9 9l11-2"/><circle cx="6" cy="18" r="3"/><circle cx="17" cy="16" r="3"/></symbol>
+    <symbol id="i-archive" viewBox="0 0 24 24"><path d="M4 7v14h16V7M2 3h20v4H2zM9 11h6"/></symbol>
+    <symbol id="i-x" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></symbol>
+    <symbol id="i-drive" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 15h18M17 17h.01"/></symbol>
+    <symbol id="i-spark" viewBox="0 0 24 24"><path d="m12 3 1.5 5.5L19 10l-5.5 1.5L12 17l-1.5-5.5L5 10l5.5-1.5zM19 16l.7 2.3L22 19l-2.3.7L19 22l-.7-2.3L16 19l2.3-.7z"/></symbol>
+    <symbol id="i-alert" viewBox="0 0 24 24"><path d="M10.3 3.6 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.6a2 2 0 0 0-3.4 0zM12 9v4M12 17h.01"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+    <symbol id="i-hash" viewBox="0 0 24 24"><path d="M10 3 8 21M16 3l-2 18M4 9h16M3 15h16"/></symbol>
+    <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></symbol>
+  </svg>
+
+  <div class="app-shell">
+    <aside class="sidebar">
+      <a class="brand" href="/" aria-label="DupeScope home">
+        <span class="brand-mark"><svg><use href="#i-copy"/></svg></span>
+        <span><strong>dupe<span>scope</span></strong><small>LOCAL CLEANUP</small></span>
+      </a>
+      <nav class="main-nav" aria-label="Dashboard">
+        <p class="nav-label">WORKSPACE</p>
+        <button class="nav-item active" data-view="overview" disabled><svg><use href="#i-grid"/></svg><span>Overview</span></button>
+        <button class="nav-item" data-view="duplicates" disabled><svg><use href="#i-copy"/></svg><span>Duplicates</span><span class="nav-count" id="nav-duplicate-count">0</span></button>
+        <button class="nav-item" data-view="locations" disabled><svg><use href="#i-map"/></svg><span>Storage map</span></button>
+      </nav>
+      <div class="sidebar-footer">
+        <div class="privacy-card">
+          <svg><use href="#i-shield"/></svg>
+          <div><strong>Private by design</strong><p>Your files stay on this computer. No uploads, no cloud.</p></div>
+        </div>
+        <span class="version-label">DUPESCOPE 1.0</span>
+      </div>
+    </aside>
+
+    <div class="workspace">
+      <header class="topbar">
+        <div>
+          <p class="eyebrow" id="page-eyebrow">YOUR LOCAL WORKSPACE</p>
+          <h1 id="page-title">Let’s clear some space.</h1>
+        </div>
+        <div class="topbar-actions">
+          <span class="local-badge"><span></span> Loopback only</span>
+          <button class="button secondary" id="new-scan-button" hidden><svg><use href="#i-plus"/></svg>New scan</button>
+        </div>
+      </header>
+
+      <main class="main-content">
+        <section id="setup-view" class="view">
+          <div class="hero-layout">
+            <div class="hero-copy">
+              <span class="hero-kicker"><svg><use href="#i-spark"/></svg> A smarter way to declutter</span>
+              <h2>Find the copies.<br><em>Keep what matters.</em></h2>
+              <p>Scan any folder for exact duplicate files, see where your storage is going, and choose the original you want to keep.</p>
+              <ul class="hero-points">
+                <li><span><svg><use href="#i-check"/></svg></span>Exact SHA-256 content matching</li>
+                <li><span><svg><use href="#i-check"/></svg></span>Preview before you decide</li>
+                <li><span><svg><use href="#i-check"/></svg></span>Nothing deleted without your approval</li>
+              </ul>
+            </div>
+
+            <div class="scan-card">
+              <div class="card-heading">
+                <span class="step-number">01</span>
+                <div><h3>Choose your folders</h3><p>One folder or several—your call.</p></div>
+              </div>
+              <label class="field-label" for="path-input">Folder path</label>
+              <div class="path-input-row">
+                <div class="input-with-icon"><svg><use href="#i-folder"/></svg><input id="path-input" type="text" placeholder="/home/you/Pictures" autocomplete="off" spellcheck="false"></div>
+                <button class="button secondary" id="add-path-button">Add</button>
+              </div>
+              <p class="field-hint">Enter an absolute path on this computer, then select Add.</p>
+              <div id="path-chips" class="path-chips"></div>
+              <div id="suggestions" class="suggestions" hidden>
+                <span>Quick add</span><div id="suggestion-list"></div>
+              </div>
+              <label class="check-row"><input id="include-hidden" type="checkbox"><span>Include hidden files and folders</span></label>
+              <div id="setup-error" class="form-error" role="alert" hidden></div>
+              <button class="button primary scan-button" id="start-scan-button" disabled><svg><use href="#i-search"/></svg>Start smart scan<svg class="end-icon"><use href="#i-arrow"/></svg></button>
+              <p class="scan-footnote"><svg><use href="#i-shield"/></svg>Read-only until you explicitly approve a cleanup.</p>
+            </div>
+          </div>
+
+          <div class="how-grid">
+            <article><span class="how-icon purple"><svg><use href="#i-copy"/></svg></span><div><span class="step-label">STEP 01</span><h3>Size + type narrows the field</h3><p>Only files with the same size and broad type need a closer look, so scans stay efficient.</p></div></article>
+            <article><span class="how-icon teal"><svg><use href="#i-hash"/></svg></span><div><span class="step-label">STEP 02</span><h3>Checksums confirm the match</h3><p>SHA-256 verifies the actual contents. Similar names or dates never count as duplicates.</p></div></article>
+            <article><span class="how-icon orange"><svg><use href="#i-eye"/></svg></span><div><span class="step-label">STEP 03</span><h3>You make the final call</h3><p>Preview every copy, pick the one to keep, and review the exact deletion list.</p></div></article>
+          </div>
+        </section>
+
+        <section id="progress-view" class="view" hidden>
+          <div class="progress-card">
+            <div class="scan-orbit"><span></span><span></span><svg><use href="#i-search"/></svg></div>
+            <p class="eyebrow">SMART SCAN IN PROGRESS</p>
+            <h2>Looking for identical files…</h2>
+            <p id="progress-message" class="progress-message">Preparing scan…</p>
+            <div class="progress-track" id="progress-track"><div id="progress-bar"></div></div>
+            <div class="progress-meta"><strong id="progress-percent">0%</strong><span id="progress-count"></span></div>
+            <div class="current-file" id="progress-current" hidden></div>
+            <button class="button ghost" id="cancel-scan-button">Cancel scan</button>
+            <p class="scan-footnote"><svg><use href="#i-shield"/></svg>You can safely leave this page; the local scan will continue.</p>
+          </div>
+        </section>
+
+        <section id="results-view" class="view" hidden>
+          <div id="scan-errors" class="warning-banner" hidden></div>
+          <div class="summary-grid">
+            <article class="summary-card"><div class="summary-top"><span>DATA SCANNED</span><span class="summary-icon purple"><svg><use href="#i-drive"/></svg></span></div><strong id="stat-total-bytes">—</strong><p><span id="stat-total-files">0</span> files across <span id="stat-root-count">0</span> folders</p></article>
+            <article class="summary-card"><div class="summary-top"><span>DUPLICATE COPIES</span><span class="summary-icon orange"><svg><use href="#i-copy"/></svg></span></div><strong id="stat-duplicate-files">—</strong><p>in <span id="stat-group-count">0</span> identical groups</p></article>
+            <article class="summary-card accent"><div class="summary-top"><span>POTENTIAL SAVINGS</span><span class="summary-icon green"><svg><use href="#i-spark"/></svg></span></div><strong id="stat-savings">—</strong><p><span id="stat-redundant-files">0</span> redundant files can be removed</p></article>
+            <article class="summary-card"><div class="summary-top"><span>DUPLICATE DATA</span><span class="summary-icon blue"><svg><use href="#i-hash"/></svg></span></div><strong id="stat-duplicate-bytes">—</strong><p>including the copies you keep</p></article>
+          </div>
+
+          <div class="section-heading"><div><p class="eyebrow">THE BIG PICTURE</p><h2>Space overview</h2></div><span class="section-note" id="scan-roots-label"></span></div>
+          <div class="dashboard-grid">
+            <article class="panel type-panel">
+              <div class="panel-heading"><div><h3>Storage by file type</h3><p>All scanned data, not just duplicates</p></div></div>
+              <div class="type-chart-wrap"><div class="donut" id="type-donut"><div class="donut-center"><strong id="donut-value">—</strong><span>total data</span></div></div><div class="type-legend" id="type-legend"></div></div>
+            </article>
+            <article class="panel location-panel">
+              <div class="panel-heading"><div><h3>Where your data lives</h3><p>Largest folders by total storage</p></div><button class="text-button" data-view="locations">Full map<svg><use href="#i-arrow"/></svg></button></div>
+              <div id="location-preview" class="location-preview"></div>
+            </article>
+          </div>
+          <article class="panel top-duplicates-panel">
+            <div class="panel-heading"><div><h3>Largest cleanup opportunities</h3><p>Groups ranked by reclaimable space</p></div><button class="text-button" data-view="duplicates">View all duplicates<svg><use href="#i-arrow"/></svg></button></div>
+            <div id="top-groups" class="top-groups"></div>
+          </article>
+        </section>
+
+        <section id="duplicates-view" class="view" hidden>
+          <div class="section-heading duplicates-heading"><div><p class="eyebrow">REVIEW & RECLAIM</p><h2>Duplicate groups</h2><p>Select the copy you want to keep in each group. Every other copy will be included in the cleanup review.</p></div><button class="button secondary" id="review-all-button"><svg><use href="#i-check"/></svg>Review all groups</button></div>
+          <div class="toolbar panel">
+            <div class="search-field"><svg><use href="#i-search"/></svg><input id="group-search" type="search" placeholder="Search file names, paths, or checksums…" aria-label="Search duplicate groups"></div>
+            <select id="category-filter" aria-label="Filter by file type"><option value="all">All file types</option></select>
+            <select id="group-sort" aria-label="Sort duplicate groups"><option value="savings">Biggest savings</option><option value="size">Largest files</option><option value="copies">Most copies</option><option value="name">File name A–Z</option></select>
+          </div>
+          <div class="results-meta"><span id="groups-result-count"></span><span><span class="keep-dot"></span>Selected file is kept</span></div>
+          <div id="groups-list" class="groups-list"></div>
+          <div id="groups-empty" class="empty-state panel" hidden><span><svg><use href="#i-search"/></svg></span><h3>No matching groups</h3><p>Try a different search or file-type filter.</p><button class="button secondary" id="clear-filters-button">Clear filters</button></div>
+          <div class="pagination" id="pagination" hidden><button class="button ghost" id="previous-page">Previous</button><span id="page-info"></span><button class="button ghost" id="next-page">Next</button></div>
+        </section>
+
+        <section id="locations-view" class="view" hidden>
+          <div class="section-heading"><div><p class="eyebrow">STORAGE MAP</p><h2>Where your data lives</h2><p>The 25 largest parent folders from your scan, ranked by total data.</p></div></div>
+          <div class="panel roots-panel"><div class="panel-heading"><div><h3>Scanned folders</h3><p>Cleanup is restricted to these locations</p></div><svg><use href="#i-shield"/></svg></div><div id="location-roots" class="location-roots"></div></div>
+          <div class="panel table-panel">
+            <div class="table-scroll"><table><thead><tr><th>Location</th><th>Files</th><th>Data used</th><th>Duplicate data</th><th>Potential savings</th></tr></thead><tbody id="locations-body"></tbody></table></div>
+          </div>
+          <p class="table-note"><svg><use href="#i-check"/></svg>Potential savings follows your current keep selections in the Duplicates view.</p>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <div id="preview-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="preview-title" hidden>
+    <div class="modal-backdrop" data-close="preview"></div>
+    <div class="modal-dialog preview-dialog">
+      <header class="modal-header"><div><p class="eyebrow">FILE PREVIEW</p><h2 id="preview-title">File</h2></div><button class="icon-button" data-close="preview" aria-label="Close preview"><svg><use href="#i-x"/></svg></button></header>
+      <div id="preview-metadata" class="preview-metadata"></div>
+      <div id="preview-content" class="preview-content"><div class="preview-loading">Loading preview…</div></div>
+      <footer class="modal-footer"><span id="preview-path" class="modal-path"></span><button class="button secondary" data-close="preview">Done</button></footer>
+    </div>
+  </div>
+
+  <div id="cleanup-modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="cleanup-title" hidden>
+    <div class="modal-backdrop" data-close="cleanup"></div>
+    <div class="modal-dialog cleanup-dialog">
+      <header class="modal-header"><div><p class="eyebrow danger">PERMANENT CLEANUP</p><h2 id="cleanup-title">Review before deleting</h2></div><button class="icon-button" data-close="cleanup" aria-label="Close cleanup review"><svg><use href="#i-x"/></svg></button></header>
+      <div class="danger-banner"><svg><use href="#i-alert"/></svg><p><strong>This cannot be undone.</strong> Files are permanently deleted, not moved to a recycle bin. Each file is checked again before removal.</p></div>
+      <div id="cleanup-summary" class="cleanup-summary"></div>
+      <div id="cleanup-list" class="cleanup-list"></div>
+      <label class="check-row acknowledgement"><input id="cleanup-acknowledge" type="checkbox"><span>I reviewed the list and understand these files will be permanently deleted.</span></label>
+      <footer class="modal-footer"><button class="button ghost" data-close="cleanup">Keep all files</button><button class="button danger-button" id="confirm-delete-button" disabled><svg><use href="#i-trash"/></svg><span>Delete duplicates</span></button></footer>
+    </div>
+  </div>
+
+  <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="true"></div>
+</body>
+</html>
