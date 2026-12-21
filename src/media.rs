@@ -1,0 +1,215 @@
+use anyhow::{Context, Result, bail};
+use serde_json::Value;
+use std::cmp::Ordering;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+pub const PHOTO_EXTS: &[&str] = &[
+    "jpg", "jpeg", "png", "tif", "tiff", "webp", "bmp", "heic", "heif",
+];
+pub const CLIP_EXTS: &[&str] = &[
+    "mp4", "mov", "mkv", "webm", "avi", "m4v", "3gp", "3g2", "mpg", "mpeg", "mts", "m2ts", "mod",
+    "ts",
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MediaKind {
+    Photo,
+    Clip,
+}
+
+impl MediaKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            MediaKind::Photo => "photo",
+            MediaKind::Clip => "clip",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct MediaItem {
+    pub path: PathBuf,
+    pub kind: MediaKind,
+    pub duration: f64,
+    pub width: u32,
+    pub height: u32,
+}
+
+pub fn extension_of(path: &Path) -> String {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase()
+}
+
+pub fn kind_for_path(path: &Path) -> Option<MediaKind> {
+    let ext = extension_of(path);
+    if PHOTO_EXTS.contains(&ext.as_str()) {
+        Some(MediaKind::Photo)
+    } else if CLIP_EXTS.contains(&ext.as_str()) {
+        Some(MediaKind::Clip)
+    } else {
+        None
+    }
+}
+
+pub fn scan_inputs(inputs: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    for input in inputs {
+        if input.is_file() {
+            if kind_for_path(input).is_some() {
+                found.push(input.clone());
+            }
+        } else if input.is_dir() {
+            collect_dir(input, &mut found)?;
+        } else {
+            bail!("not a file or directory: {}", input.display());
+        }
+    }
+    found.sort_by(|a, b| natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()));
+    found.dedup();
+    Ok(found)
+}
+
+fn collect_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    let entries =
+        std::fs::read_dir(dir).with_context(|| format!("reading directory {}", dir.display()))?;
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            collect_dir(&path, out)?;
+        } else if file_type.is_file() && kind_for_path(&path).is_some() {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+pub fn probe_media(path: &Path) -> Result<MediaItem> {
+    let kind = kind_for_path(path)
+        .with_context(|| format!("unsupported media type: {}", path.display()))?;
+    let output = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_streams",
+        ])
+        .arg(path)
+        .output()
+        .with_context(|| format!("running ffprobe on {}", path.display()))?;
+    if !output.status.success() {
+        bail!(
+            "ffprobe failed for {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let json: Value = serde_json::from_slice(&output.stdout)?;
+    let mut width = 0u32;
+    let mut height = 0u32;
+    let mut stream_duration = None;
+    if let Some(streams) = json["streams"].as_array() {
+        for stream in streams {
+            if stream["codec_type"] == "video" && width == 0 {
+                width = stream["width"].as_u64().unwrap_or(0) as u32;
+                height = stream["height"].as_u64().unwrap_or(0) as u32;
+                stream_duration = stream["duration"]
+                    .as_str()
+                    .and_then(|d| d.parse::<f64>().ok());
+            }
+        }
+    }
+    let duration = json["format"]["duration"]
+        .as_str()
+        .and_then(|d| d.parse::<f64>().ok())
+        .or(stream_duration)
+        .unwrap_or(0.0);
+    Ok(MediaItem {
+        path: path.to_path_buf(),
+        kind,
+        duration: if kind == MediaKind::Photo {
+            0.0
+        } else {
+            duration
+        },
+        width,
+        height,
+    })
+}
+
+pub fn probe_all(paths: &[PathBuf], jobs: usize) -> Vec<MediaItem> {
+    let mut items = Vec::new();
+    for chunk in paths.chunks(jobs.max(1)) {
+        let results: Vec<_> = std::thread::scope(|scope| {
+            let handles: Vec<_> = chunk
+                .iter()
+                .map(|p| scope.spawn(move || probe_media(p)))
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for (path, result) in chunk.iter().zip(results) {
+            match result {
+                Ok(item) => items.push(item),
+                Err(err) => eprintln!("WARN: skipping {}: {err:#}", path.display()),
+            }
+        }
+    }
+    items
+}
+
+pub fn natural_cmp(a: &str, b: &str) -> Ordering {
+    let mut a_chars = a.chars().peekable();
+    let mut b_chars = b.chars().peekable();
+    loop {
+        match (a_chars.peek().copied(), b_chars.peek().copied()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(ca), Some(cb)) => {
+                if ca.is_ascii_digit() && cb.is_ascii_digit() {
+                    let na = take_number(&mut a_chars);
+                    let nb = take_number(&mut b_chars);
+                    let cmp = na.len().cmp(&nb.len()).then_with(|| na.cmp(&nb));
+                    if cmp != Ordering::Equal {
+                        return cmp;
+                    }
+                } else {
+                    let ca = ca.to_ascii_lowercase();
+                    let cb = cb.to_ascii_lowercase();
+                    if ca != cb {
+                        return ca.cmp(&cb);
+                    }
+                    a_chars.next();
+                    b_chars.next();
+                }
+            }
+        }
+    }
+}
+
+fn take_number(chars: &mut std::iter::Peekable<std::str::Chars>) -> String {
+    let mut digits = String::new();
+    while let Some(c) = chars.peek().copied() {
+        if !c.is_ascii_digit() {
+            break;
+        }
+        digits.push(c);
+        chars.next();
+    }
+    let trimmed = digits.trim_start_matches('0');
+    if trimmed.is_empty() {
+        "0".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
