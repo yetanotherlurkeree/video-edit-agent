@@ -1,6 +1,9 @@
 use anyhow::{Context, Result, bail};
 use std::path::Path;
 
+pub const OUTPUT_WIDTH: u32 = 1920;
+pub const OUTPUT_HEIGHT: u32 = 1080;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SegmentOrder {
     Score,
@@ -28,6 +31,7 @@ pub struct StyleConfig {
     pub title_sec: f64,
     pub x264_preset: String,
     pub x264_crf: u32,
+    pub scale_flags: String,
     pub order: SegmentOrder,
     pub analysis_fps: u32,
     pub proxy_width: u32,
@@ -56,6 +60,7 @@ impl StyleConfig {
             title_sec: 2.5,
             x264_preset: "veryfast".to_string(),
             x264_crf: 21,
+            scale_flags: "fast_bilinear".to_string(),
             order: SegmentOrder::Score,
             analysis_fps: 8,
             proxy_width: 128,
@@ -155,7 +160,22 @@ impl StyleConfig {
             s.set_key(key, value)
                 .with_context(|| format!("{}:{lineno}: bad value for {key}", path.display()))?;
         }
+        s.validate_output()?;
         Ok(s)
+    }
+
+    pub fn validate_output(&self) -> Result<()> {
+        if self.width != OUTPUT_WIDTH || self.height != OUTPUT_HEIGHT {
+            bail!(
+                "output must always be {}x{}; style '{}' uses {}x{}",
+                OUTPUT_WIDTH,
+                OUTPUT_HEIGHT,
+                self.name,
+                self.width,
+                self.height
+            );
+        }
+        Ok(())
     }
 
     fn set_key(&mut self, key: &str, value: &str) -> Result<()> {
@@ -183,6 +203,12 @@ impl StyleConfig {
             "TITLE_SEC" => num!(title_sec, f64),
             "X264_PRESET" => self.x264_preset = value.to_string(),
             "X264_CRF" => num!(x264_crf, u32),
+            "SCALE_FLAGS" => {
+                self.scale_flags = match value {
+                    "fast_bilinear" | "bilinear" | "bicubic" | "lanczos" => value.to_string(),
+                    _ => bail!("SCALE_FLAGS must be fast_bilinear, bilinear, bicubic or lanczos"),
+                };
+            }
             "ORDER" => {
                 self.order = match value.to_lowercase().as_str() {
                     "score" => SegmentOrder::Score,
@@ -199,5 +225,39 @@ impl StyleConfig {
             other => bail!("unknown style key '{other}'"),
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_resolution_is_fixed_to_1080p() {
+        let mut style = StyleConfig::base("test");
+        assert!(style.validate_output().is_ok());
+        style.width = 1280;
+        style.height = 720;
+        assert!(style.validate_output().is_err());
+    }
+
+    #[test]
+    fn scale_flags_are_validated() {
+        let mut style = StyleConfig::base("test");
+        style.set_key("SCALE_FLAGS", "bicubic").unwrap();
+        assert_eq!(style.scale_flags, "bicubic");
+        assert!(style.set_key("SCALE_FLAGS", "invalid").is_err());
+    }
+
+    #[test]
+    fn builtin_styles_produce_1080p() {
+        for name in StyleConfig::names() {
+            assert!(
+                StyleConfig::builtin(name)
+                    .unwrap()
+                    .validate_output()
+                    .is_ok()
+            );
+        }
     }
 }

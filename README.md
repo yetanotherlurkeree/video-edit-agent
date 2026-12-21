@@ -70,10 +70,10 @@ For a portable static binary on glibc distros:
 $ videorecap --tui ~/media/trips
 
 # plan only — shows scores, chosen highlights and cut points, no encoding
-$ videorecap --dry-run -m ~/music/summer.mp3 ~/media/trips/2026-portugal
+$ videorecap --dry-run -m ~/music/summer.flac ~/media/trips/2026-portugal
 
-# render a beat-matched recap (default style: montage)
-$ videorecap -m ~/music/summer.mp3 -t "Portugal 2026" ~/media/trips/2026-portugal
+# render a beat-matched recap (default style: montage; FLAC needs no conversion)
+$ videorecap -m ~/music/summer.flac -t "Portugal 2026" ~/media/trips/2026-portugal
 
 # target duration and style
 $ videorecap -s chronicle -d 240 -m ~/music/best-of.mp3 ~/media/trips
@@ -87,7 +87,23 @@ $ videorecap styles
 
 Inputs may be directories (searched recursively) and/or individual files, in
 any mix. Output defaults to `<dir>/<name>-recap.mp4` for a single directory,
-else `./recap.mp4`. Output is H.264 + AAC MP4 with `+faststart`.
+else `./recap.mp4`. Output is **always 1920×1080 H.264 + AAC in an `.mp4`
+container** with `+faststart`. Other output resolutions and container extensions
+are rejected, and the encoded file is verified with ffprobe.
+
+### FLAC, GoPro, and 4K inputs
+
+- **FLAC** works directly for beat detection and as soundtrack through ffmpeg;
+  no intermediate WAV is needed. The MP4 soundtrack is encoded as AAC.
+- GoPro `MP4`/`MOV` inputs, including 4K and 1080p H.264/HEVC, are supported when
+  the installed ffmpeg has the corresponding decoder.
+- A permanent downscaled copy of large GoPro files is **not needed**. Analysis
+  uses a 128×96 proxy, and rendering decodes only the selected fragments with
+  fast input seeking before scaling them directly to 1920×1080. This avoids
+  extra disk usage, a full extra encode, and generation loss.
+- Scaling uses `fast_bilinear` by default to reduce CPU cost on 4K sources. Set
+  `SCALE_FLAGS=bicubic` or `lanczos` in a custom style for slower, higher-quality
+  scaling. Aspect ratio is preserved and padded to the fixed 1080p frame.
 
 ### Optional Mistral AI direction
 
@@ -125,8 +141,8 @@ rather than putting a key directly in the config file.
   speed for overall fade in/out.
 - `--analysis-fps 4` halves analysis decode work; `--encoder-threads N` caps
   x264 threads per job; `--jobs 1` gives a single-job, low-memory run.
-- Use a smaller style for slow CPUs, e.g. a copy of `styles/montage.conf`
-  with `W=1280`, `H=720`, `X264_PRESET=ultrafast`.
+- Keep the required 1080p output, but use `X264_PRESET=ultrafast` and the default
+  `SCALE_FLAGS=fast_bilinear` in a custom style for slower CPUs.
 - The target duration is content-limited: if the selected highlights cannot
   fill it (few inputs, `max_highlights_per_clip` caps), the video ends
   earlier rather than repeating shots.
@@ -139,7 +155,9 @@ Built-ins: `montage`, `chronicle`, `slideshow`. Custom styles use the same
 specific keys: `PHOTO_BEATS`, `CLIP_BEATS` (segment lengths in beats),
 `MIN_DURATION`, `MAX_DURATION`, `DEFAULT_DURATION`, `PHOTO_RATIO`,
 `MAX_HIGHLIGHTS_PER_CLIP`, `WINDOW_SEC`, `WINDOW_STEP`, `ORDER`
-(`score|chronological`), `ANALYSIS_FPS`, `PROXY_WIDTH`, `PROXY_HEIGHT`.
+(`score|chronological`), `ANALYSIS_FPS`, `PROXY_WIDTH`, `PROXY_HEIGHT`, and
+`SCALE_FLAGS` (`fast_bilinear`, `bilinear`, `bicubic`, or `lanczos`). `W` and `H`
+may be present for compatibility but must remain `1920` and `1080`.
 Pass a style with `-s name` (found in `./styles` or next to the binary) or
 `-s path/to/file.conf`.
 

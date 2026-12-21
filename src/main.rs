@@ -29,11 +29,11 @@ struct Cli {
     #[arg(short, long)]
     music: Option<PathBuf>,
 
-    /// Output file (default: <dir>/<name>-recap.mp4 for one directory, else ./recap.mp4)
+    /// Output .mp4 file, always 1920x1080 H.264 + AAC (default: <dir>/<name>-recap.mp4 for one directory, else ./recap.mp4)
     #[arg(short, long)]
     output: Option<PathBuf>,
 
-    /// Style: montage | chronicle | slideshow, or a .conf file
+    /// Style: montage | chronicle | slideshow, or a .conf file (output resolution is fixed at 1920x1080)
     #[arg(short, long, default_value = "montage")]
     style: String,
 
@@ -181,6 +181,16 @@ fn run(cli: Cli) -> Result<()> {
     if cli.inputs.is_empty() {
         bail!("no inputs given (pass files/directories, or use --tui)");
     }
+    let mut style_config = style::StyleConfig::load(&cli.style)?;
+    if let Some(fps) = cli.analysis_fps {
+        style_config.analysis_fps = fps;
+    }
+    let output = cli
+        .output
+        .clone()
+        .unwrap_or_else(|| default_output(&cli.inputs));
+    render::validate_output_file(&output)?;
+
     let paths = media::scan_inputs(&cli.inputs)?;
     if paths.is_empty() {
         bail!("no photos or clips found in the given inputs");
@@ -189,11 +199,6 @@ fn run(cli: Cli) -> Result<()> {
     let items = media::probe_all(&paths, cli.jobs);
     if items.is_empty() {
         bail!("no readable media (ffprobe failed on everything)");
-    }
-
-    let mut style_config = style::StyleConfig::load(&cli.style)?;
-    if let Some(fps) = cli.analysis_fps {
-        style_config.analysis_fps = fps;
     }
 
     let music = cli.music.clone();
@@ -214,11 +219,6 @@ fn run(cli: Cli) -> Result<()> {
         }
         _ => None,
     };
-
-    let output = cli
-        .output
-        .clone()
-        .unwrap_or_else(|| default_output(&cli.inputs));
 
     let edit_plan = plan::build_plan(plan::PlanRequest {
         items,

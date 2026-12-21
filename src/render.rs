@@ -1,5 +1,5 @@
 use crate::plan::{EditPlan, PlannedKind, PlannedSegment};
-use crate::style::StyleConfig;
+use crate::style::{OUTPUT_HEIGHT, OUTPUT_WIDTH, StyleConfig};
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -67,9 +67,38 @@ fn base_args() -> Vec<String> {
     ]
 }
 
+pub(crate) fn validate_output_file(out: &Path) -> Result<()> {
+    let is_mp4 = out
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(|extension| extension.eq_ignore_ascii_case("mp4"))
+        .unwrap_or(false);
+    if !is_mp4 {
+        bail!("output must be an .mp4 file: {}", out.display());
+    }
+    Ok(())
+}
+
+fn verify_output(out: &Path) -> Result<()> {
+    let probe = crate::media::probe_media(out)
+        .with_context(|| format!("verifying output {}", out.display()))?;
+    if probe.width != OUTPUT_WIDTH || probe.height != OUTPUT_HEIGHT {
+        bail!(
+            "encoded output is {}x{}, expected {}x{}",
+            probe.width,
+            probe.height,
+            OUTPUT_WIDTH,
+            OUTPUT_HEIGHT
+        );
+    }
+    Ok(())
+}
+
 pub fn render_plan(plan: &EditPlan, out: &Path, options: &RenderOptions) -> Result<()> {
-    let work = WorkDir::new(options.keep_work)?;
     let style = &plan.style;
+    style.validate_output()?;
+    validate_output_file(out)?;
+    let work = WorkDir::new(options.keep_work)?;
     let total = plan.segments.len();
     let next = AtomicUsize::new(0);
     let done = AtomicUsize::new(0);
@@ -183,10 +212,13 @@ pub fn render_plan(plan: &EditPlan, out: &Path, options: &RenderOptions) -> Resu
             "-movflags".into(),
             "+faststart".into(),
             "-shortest".into(),
+            "-f".into(),
+            "mp4".into(),
             out.to_string_lossy().into_owned(),
         ]);
         run_ffmpeg(&args)?;
     }
+    verify_output(out)?;
     eprintln!("done: {}", out.display());
     Ok(())
 }
@@ -260,8 +292,15 @@ fn render_photo_segment(
         )
     };
     let filter = format!(
-        "scale={}*2:{}*2:force_original_aspect_ratio=increase,crop={}*2:{}*2,zoompan=z='{zoom_expr}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s={}x{}:fps={},format=yuv420p",
-        style.width, style.height, style.width, style.height, style.width, style.height, style.fps
+        "scale={}*2:{}*2:force_original_aspect_ratio=increase:flags={},crop={}*2:{}*2,zoompan=z='{zoom_expr}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s={}x{}:fps={},format=yuv420p",
+        style.width,
+        style.height,
+        style.scale_flags,
+        style.width,
+        style.height,
+        style.width,
+        style.height,
+        style.fps
     );
     let mut args = base_args();
     args.extend([
@@ -287,8 +326,8 @@ fn render_clip_segment(
 ) -> Result<()> {
     let src = segment.source.as_ref().unwrap();
     let filter = format!(
-        "fps={},scale={}:{}:force_original_aspect_ratio=decrease,pad={}:{}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,format=yuv420p",
-        style.fps, style.width, style.height, style.width, style.height
+        "fps={},scale={}:{}:force_original_aspect_ratio=decrease:flags={},pad={}:{}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,format=yuv420p",
+        style.fps, style.width, style.height, style.scale_flags, style.width, style.height
     );
     let mut args = base_args();
     args.extend([
@@ -482,8 +521,23 @@ fn finish_reencode(plan: &EditPlan, list: &Path, out: &Path, total: f64) -> Resu
         "192k".into(),
         "-movflags".into(),
         "+faststart".into(),
+        "-f".into(),
+        "mp4".into(),
         out.to_string_lossy().into_owned(),
     ]);
     let _ = style;
     run_ffmpeg(&args)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_file_must_have_mp4_extension() {
+        assert!(validate_output_file(Path::new("recap.mp4")).is_ok());
+        assert!(validate_output_file(Path::new("recap.MP4")).is_ok());
+        assert!(validate_output_file(Path::new("recap.mkv")).is_err());
+        assert!(validate_output_file(Path::new("recap")).is_err());
+    }
 }

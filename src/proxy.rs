@@ -55,6 +55,7 @@ pub fn decode_gray_proxy(
     fps: Option<u32>,
     width: u32,
     height: u32,
+    scale_flags: &str,
 ) -> Result<GrayProxy> {
     let mut args: Vec<String> = vec!["-v".into(), "error".into(), "-i".into()];
     args.push(path.to_string_lossy().into_owned());
@@ -64,7 +65,7 @@ pub fn decode_gray_proxy(
         filters.push(format!("fps={fps}"));
     }
     filters.push(format!(
-        "scale={width}:{height}:force_original_aspect_ratio=decrease"
+        "scale={width}:{height}:force_original_aspect_ratio=decrease:flags={scale_flags}"
     ));
     filters.push(format!("pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black"));
     filters.push("format=gray".into());

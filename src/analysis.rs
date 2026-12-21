@@ -145,6 +145,7 @@ pub fn analyze_clip(item: &MediaItem, style: &StyleConfig) -> Result<ClipAnalysi
         Some(style.analysis_fps),
         style.proxy_width,
         style.proxy_height,
+        &style.scale_flags,
     )?;
     let frames = compute_frame_features(&proxy);
     let pcm = decode_pcm_mono(&item.path, AUDIO_SAMPLE_RATE).unwrap_or_default();
@@ -160,7 +161,13 @@ pub fn analyze_clip(item: &MediaItem, style: &StyleConfig) -> Result<ClipAnalysi
 }
 
 pub fn analyze_photo(item: &MediaItem, style: &StyleConfig) -> Result<PhotoAnalysis> {
-    let proxy = decode_gray_proxy(&item.path, None, style.proxy_width, style.proxy_height)?;
+    let proxy = decode_gray_proxy(
+        &item.path,
+        None,
+        style.proxy_width,
+        style.proxy_height,
+        &style.scale_flags,
+    )?;
     let features = compute_frame_features(&proxy);
     let sharpness = features.sharpness.first().copied().unwrap_or(0.0);
     let luma = features.luma.first().copied().unwrap_or(0.0);
