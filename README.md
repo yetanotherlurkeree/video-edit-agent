@@ -1,11 +1,130 @@
 # video-edit-agent
 
+Two ways to turn holiday photos and clips into recap videos:
+
+1. **`videorecap`** (Rust, in `src/`) — smart, beat-matched compilations with
+   on-device analysis and an optional TUI. No AI model or API key required.
+2. **`recap.sh` / `yearly.sh`** (bash, original) — simpler ffmpeg pipelines for
+   trip recaps and a yearly "best of" (see bottom of this README).
+
+---
+
+## videorecap (Rust)
+
+`videorecap` selects the most interesting moments from a directory (or a list)
+of photos and clips, cuts them to the beat of your music, and renders one MP4
+of typically 2–5 minutes. Everything runs locally on the CPU; it is designed
+to stay usable on slow machines.
+
+### What makes the edit "smart" (no model needed)
+
+- Every clip is decoded once to a tiny grey proxy (default 128×96 @ 8 fps)
+  plus mono 8 kHz audio. In Rust it then computes per-frame **motion**, 
+  **sharpness** (Laplacian energy), **exposure**, and per-window **audio
+  energy**. Candidate windows are scored from these signals; the best
+  non-overlapping windows become the highlights.
+- Photos are scored on sharpness and exposure, so blurry or black frames sink
+  to the bottom.
+- **Beat detection**: onset-strength autocorrelation estimates BPM and phase
+  of the soundtrack. Segment durations are quantized to whole beats and the
+  music is seeked to the first beat, so every cut lands on the beat.
+- Styles control pacing and ordering: `montage` (fast, score-ordered),
+  `chronicle` (slower, chronological), `slideshow` (photo-forward).
+
+### Install
+
+Requirements: Rust ≥ 1.85 (edition 2024) and `ffmpeg`/`ffprobe` on PATH.
+A font (DejaVu) is only needed for title cards.
+
+**NixOS / Nix**
+
+```console
+$ nix build          # builds and wraps ffmpeg + fonts into the package
+$ ./result/bin/videorecap --help
+$ nix develop        # shell with cargo, rustc, ffmpeg, fonts
+```
+
+**Alpine Linux** (musl, static by default)
+
+```console
+# apk add build-base cargo rust ffmpeg font-dejavu
+$ cargo build --release
+# install -Dm755 target/release/videorecap /usr/local/bin/videorecap
+```
+
+**Debian/Ubuntu, Fedora, Arch, other distros**
+
+```console
+# install cargo/rustc (≥ 1.85, use rustup if your distro is older) + ffmpeg
+$ cargo build --release
+$ install -Dm755 target/release/videorecap ~/.local/bin/videorecap
+```
+
+For a portable static binary on glibc distros:
+`cargo build --release --target x86_64-unknown-linux-musl`.
+
+### Usage
+
+```console
+# interactive terminal UI: pick files, music, style, duration, output
+$ videorecap --tui ~/media/trips
+
+# plan only — shows scores, chosen highlights and cut points, no encoding
+$ videorecap --dry-run -m ~/music/summer.mp3 ~/media/trips/2026-portugal
+
+# render a beat-matched recap (default style: montage)
+$ videorecap -m ~/music/summer.mp3 -t "Portugal 2026" ~/media/trips/2026-portugal
+
+# target duration and style
+$ videorecap -s chronicle -d 240 -m ~/music/best-of.mp3 ~/media/trips
+
+# inspect the detected beat grid of a song
+$ videorecap beats ~/music/summer.mp3
+
+# list built-in styles
+$ videorecap styles
+```
+
+Inputs may be directories (searched recursively) and/or individual files, in
+any mix. Output defaults to `<dir>/<name>-recap.mp4` for a single directory,
+else `./recap.mp4`. Output is H.264 + AAC MP4 with `+faststart`.
+
+### Slow-machine tuning
+
+- The default final assembly is **stream copy**: segments are encoded once, in
+  parallel (`--jobs`, default min(CPU count, 4)), then concatenated and muxed
+  with the soundtrack without a second video encode. `--final-encode` trades
+  speed for overall fade in/out.
+- `--analysis-fps 4` halves analysis decode work; `--encoder-threads N` caps
+  x264 threads per job; `--jobs 1` gives a single-job, low-memory run.
+- Use a smaller style for slow CPUs, e.g. a copy of `styles/montage.conf`
+  with `W=1280`, `H=720`, `X264_PRESET=ultrafast`.
+- The target duration is content-limited: if the selected highlights cannot
+  fill it (few inputs, `max_highlights_per_clip` caps), the video ends
+  earlier rather than repeating shots.
+
+### Styles
+
+Built-ins: `montage`, `chronicle`, `slideshow`. Custom styles use the same
+`KEY=VALUE` format as the bash scripts (`W`, `H`, `FPS`, `PHOTO_SEC`,
+`CLIP_SEC`, `ZOOM_MAX`, `TITLE_SEC`, `X264_PRESET`, `X264_CRF`, …) plus Rust
+specific keys: `PHOTO_BEATS`, `CLIP_BEATS` (segment lengths in beats),
+`MIN_DURATION`, `MAX_DURATION`, `DEFAULT_DURATION`, `PHOTO_RATIO`,
+`MAX_HIGHLIGHTS_PER_CLIP`, `WINDOW_SEC`, `WINDOW_STEP`, `ORDER`
+(`score|chronological`), `ANALYSIS_FPS`, `PROXY_WIDTH`, `PROXY_HEIGHT`.
+Pass a style with `-s name` (found in `./styles` or next to the binary) or
+`-s path/to/file.conf`.
+
+---
+
+## recap.sh / yearly.sh (bash)
+
 Quick video recaps of every trip, plus a yearly "best of" compilation, built
 with plain `ffmpeg`. Designed for holiday media that lives on a media vault
 (served over NFS) and is edited on a desktop machine, because a low-power
 homeserver CPU can't encode video.
 
-## What it does
+### What it does
 
 - **`recap.sh TRIP_DIR`** turns one trip folder (~100 photos, ~50 clips is the
   sweet spot) into a single MP4: title card, Ken Burns pans over photos,
@@ -18,7 +137,7 @@ homeserver CPU can't encode video.
 - Output is H.264 + AAC MP4 (`+faststart`), so it plays on TVs and streaming
   boxes (e.g. MiniDLNA/DLNA clients).
 
-## Requirements
+### Requirements
 
 - Linux with `ffmpeg`/`ffprobe` and GNU `awk`, `sort -V`, `find`.
 - On NixOS, run everything inside a shell that has ffmpeg:
@@ -30,7 +149,7 @@ homeserver CPU can't encode video.
   (`ffmpeg_7-full` also decodes HEIC/HEIF phone photos; `dejavu_fonts` +
   `fontconfig` provide the title-card font.)
 
-## Usage
+### Usage
 
 ```console
 # edit plan only — shows which photos/clips get used, no encoding, fast:
@@ -47,7 +166,7 @@ $ ./yearly.sh --dry-run -y 2026 -m ~/music/best-of.mp3 /media/trips
 $ ./yearly.sh -y 2026 -m ~/music/best-of.mp3 /media/trips
 ```
 
-## Styles
+### Styles
 
 | Style        | Feel                                  | Length for 60 photos + 25 clips |
 |--------------|---------------------------------------|---------------------------------|
@@ -58,7 +177,7 @@ $ ./yearly.sh -y 2026 -m ~/music/best-of.mp3 /media/trips
 Copy a file from `styles/` and tweak it to make your own style; pass it with
 `-s <name>`.
 
-## Notes
+### Notes
 
 - Media is picked in camera-name order (`sort -V`, so `IMG_0001…IMG_0500`
   stays chronological) and sampled down evenly if a folder exceeds the

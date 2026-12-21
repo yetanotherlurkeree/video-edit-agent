@@ -1,0 +1,245 @@
+mod analysis;
+mod beats;
+mod media;
+mod plan;
+mod proxy;
+mod render;
+mod style;
+mod tui;
+
+use anyhow::{bail, Context, Result};
+use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(
+    name = "videorecap",
+    version,
+    about = "Beat-matched photo/video recap compiler with smart on-device analysis (no AI model needed)"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Commands>,
+
+    /// Photos, clips, or directories (searched recursively) to include
+    inputs: Vec<PathBuf>,
+
+    /// Soundtrack file; beats are detected and cuts snap to the beat
+    #[arg(short, long)]
+    music: Option<PathBuf>,
+
+    /// Output file (default: <dir>/<name>-recap.mp4 for one directory, else ./recap.mp4)
+    #[arg(short, long)]
+    output: Option<PathBuf>,
+
+    /// Style: montage | chronicle | slideshow, or a .conf file
+    #[arg(short, long, default_value = "montage")]
+    style: String,
+
+    /// Target duration in seconds (default: style default, clamped to 2-5 min)
+    #[arg(short, long)]
+    duration: Option<f64>,
+
+    /// Optional title card text
+    #[arg(short, long)]
+    title: Option<String>,
+
+    /// Open the interactive terminal UI to select media, music and options
+    #[arg(long)]
+    tui: bool,
+
+    /// Only print the edit plan, do not encode
+    #[arg(long)]
+    dry_run: bool,
+
+    /// Parallel analysis/render jobs (default: min(CPU count, 4))
+    #[arg(long, default_value_t = default_jobs())]
+    jobs: usize,
+
+    /// Do not snap cut points to the detected beat grid
+    #[arg(long)]
+    no_beat_snap: bool,
+
+    /// Re-encode the final pass (adds cross-fades) instead of fast stream copy
+    #[arg(long)]
+    final_encode: bool,
+
+    /// Keep the temporary work directory for debugging
+    #[arg(long)]
+    keep_work: bool,
+
+    /// Override analysis frame rate (lower is faster on slow machines)
+    #[arg(long)]
+    analysis_fps: Option<u32>,
+
+    /// x264 threads per segment job (default: CPUs/jobs, 0 = auto)
+    #[arg(long)]
+    encoder_threads: Option<u32>,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Detect and print the beat grid of a music file
+    Beats { music: PathBuf },
+    /// List available built-in styles
+    Styles,
+}
+
+fn default_jobs() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .min(4)
+}
+
+fn default_encoder_threads(jobs: usize) -> u32 {
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2);
+    if jobs <= 1 {
+        0
+    } else {
+        (cpus / jobs).max(1) as u32
+    }
+}
+
+fn default_output(inputs: &[PathBuf]) -> PathBuf {
+    if inputs.len() == 1 && inputs[0].is_dir() {
+        let dir = &inputs[0];
+        let name = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "recap".to_string());
+        return dir.join(format!("{name}-recap.mp4"));
+    }
+    PathBuf::from("recap.mp4")
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match &cli.command {
+        Some(Commands::Beats { music }) => {
+            let grid = beats::detect_beats_in_file(music)
+                .with_context(|| format!("analysing {}", music.display()))?;
+            match grid {
+                Some(g) => {
+                    println!("BPM        : {:.1}", g.bpm);
+                    println!("Period     : {:.4}s", g.period);
+                    println!("First beat : {:.4}s", g.offset);
+                    println!("Confidence : {:.2}", g.confidence);
+                    let times: Vec<String> = g
+                        .beat_times(30.0)
+                        .iter()
+                        .map(|t| format!("{t:.2}"))
+                        .collect();
+                    println!("Beats (first 30s): {}", times.join(" "));
+                }
+                None => println!("no clear beat detected"),
+            }
+            return Ok(());
+        }
+        Some(Commands::Styles) => {
+            for name in style::StyleConfig::names() {
+                let s = style::StyleConfig::builtin(name).unwrap();
+                println!(
+                    "{:<10} default {:>5.0}s  range {:.0}-{:.0}s  photo {:.1}s/clip {:.1}s  ratio {:.2}  order {:?}",
+                    name,
+                    s.default_duration,
+                    s.min_duration,
+                    s.max_duration,
+                    s.photo_sec,
+                    s.clip_sec,
+                    s.photo_ratio,
+                    s.order
+                );
+            }
+            return Ok(());
+        }
+        None => {}
+    }
+
+    if cli.tui {
+        match tui::run(cli)? {
+            Some(cli) => run(cli),
+            None => Ok(()),
+        }
+    } else {
+        run(cli)
+    }
+}
+
+fn run(cli: Cli) -> Result<()> {
+    if cli.inputs.is_empty() {
+        bail!("no inputs given (pass files/directories, or use --tui)");
+    }
+    let paths = media::scan_inputs(&cli.inputs)?;
+    if paths.is_empty() {
+        bail!("no photos or clips found in the given inputs");
+    }
+    eprintln!("probing {} media files...", paths.len());
+    let items = media::probe_all(&paths, cli.jobs);
+    if items.is_empty() {
+        bail!("no readable media (ffprobe failed on everything)");
+    }
+
+    let mut style_config = style::StyleConfig::load(&cli.style)?;
+    if let Some(fps) = cli.analysis_fps {
+        style_config.analysis_fps = fps;
+    }
+
+    let music = cli.music.clone();
+    if let Some(m) = &music {
+        if !m.is_file() {
+            bail!("music file not found: {}", m.display());
+        }
+    }
+    let beat_grid = if music.is_some() && !cli.no_beat_snap {
+        let grid = beats::detect_beats_in_file(music.as_ref().unwrap())?;
+        match &grid {
+            Some(g) => eprintln!(
+                "detected {:.1} BPM (period {:.3}s, offset {:.3}s, confidence {:.2})",
+                g.bpm, g.period, g.offset, g.confidence
+            ),
+            None => eprintln!("no clear beat detected; using fixed segment durations"),
+        }
+        grid
+    } else {
+        None
+    };
+
+    let output = cli
+        .output
+        .clone()
+        .unwrap_or_else(|| default_output(&cli.inputs));
+
+    let edit_plan = plan::build_plan(plan::PlanRequest {
+        items,
+        style: style_config,
+        music,
+        beat_grid,
+        target_duration: cli.duration,
+        title: cli.title.clone(),
+        jobs: cli.jobs,
+        beat_snap: !cli.no_beat_snap,
+    })?;
+
+    plan::print_plan(&edit_plan);
+    if cli.dry_run {
+        eprintln!("dry run, nothing encoded");
+        return Ok(());
+    }
+
+    render::render_plan(
+        &edit_plan,
+        &output,
+        &render::RenderOptions {
+            jobs: cli.jobs,
+            final_encode: cli.final_encode,
+            keep_work: cli.keep_work,
+            encoder_threads: cli
+                .encoder_threads
+                .unwrap_or_else(|| default_encoder_threads(cli.jobs)),
+        },
+    )?;
+    Ok(())
+}

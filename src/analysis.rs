@@ -1,0 +1,344 @@
+use crate::media::{MediaItem, MediaKind};
+use crate::proxy::{decode_gray_proxy, decode_pcm_mono, GrayProxy};
+use crate::style::StyleConfig;
+use anyhow::Result;
+
+pub const AUDIO_SAMPLE_RATE: u32 = 8000;
+
+#[derive(Default, Debug)]
+pub struct FrameFeatures {
+    pub motion: Vec<f64>,
+    pub sharpness: Vec<f64>,
+    pub luma: Vec<f64>,
+}
+
+#[derive(Debug)]
+pub struct ClipAnalysis {
+    pub item: MediaItem,
+    pub frames: FrameFeatures,
+    pub fps: f64,
+    pub audio_rms: Vec<f64>,
+    pub audio_window: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct PhotoAnalysis {
+    pub item: MediaItem,
+    pub sharpness: f64,
+    pub luma: f64,
+    pub score: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct ScoredWindow {
+    pub clip_index: usize,
+    pub start: f64,
+    pub duration: f64,
+    pub score: f64,
+}
+
+pub fn compute_frame_features(proxy: &GrayProxy) -> FrameFeatures {
+    let count = proxy.frame_count();
+    let mut features = FrameFeatures {
+        motion: vec![0.0; count],
+        sharpness: vec![0.0; count],
+        luma: vec![0.0; count],
+    };
+    let w = proxy.width;
+    let h = proxy.height;
+    if w < 4 || h < 4 {
+        return features;
+    }
+    for i in 0..count {
+        let frame = proxy.frame(i);
+        features.luma[i] = mean_luma(frame);
+        features.sharpness[i] = laplacian_energy(frame, w, h);
+        if i > 0 {
+            features.motion[i] = mean_abs_diff(proxy.frame(i - 1), frame);
+        }
+    }
+    features
+}
+
+fn mean_luma(frame: &[u8]) -> f64 {
+    if frame.is_empty() {
+        return 0.0;
+    }
+    let step = (frame.len() / 4096).max(1);
+    let mut sum = 0u64;
+    let mut n = 0u64;
+    for &p in frame.iter().step_by(step) {
+        sum += p as u64;
+        n += 1;
+    }
+    if n == 0 {
+        0.0
+    } else {
+        sum as f64 / n as f64 / 255.0
+    }
+}
+
+fn mean_abs_diff(a: &[u8], b: &[u8]) -> f64 {
+    let step = (a.len() / 4096).max(1);
+    let mut sum = 0u64;
+    let mut n = 0u64;
+    for i in (0..a.len().min(b.len())).step_by(step) {
+        sum += a[i].abs_diff(b[i]) as u64;
+        n += 1;
+    }
+    if n == 0 {
+        0.0
+    } else {
+        sum as f64 / n as f64 / 255.0
+    }
+}
+
+fn laplacian_energy(frame: &[u8], w: usize, h: usize) -> f64 {
+    let mut sum = 0f64;
+    let mut n = 0u64;
+    let x_step = (w / 64).max(1);
+    let y_step = (h / 64).max(1);
+    let mut y = 1;
+    while y + 1 < h {
+        let mut x = 1;
+        while x + 1 < w {
+            let idx = y * w + x;
+            let center = frame[idx] as f64;
+            let lap = 4.0 * center
+                - frame[idx - 1] as f64
+                - frame[idx + 1] as f64
+                - frame[idx - w] as f64
+                - frame[idx + w] as f64;
+            sum += lap * lap;
+            n += 1;
+            x += x_step;
+        }
+        y += y_step;
+    }
+    if n == 0 {
+        0.0
+    } else {
+        sum / n as f64
+    }
+}
+
+pub fn compute_audio_energy(pcm: &[f32], sample_rate: u32, window: f64) -> Vec<f64> {
+    let win = ((sample_rate as f64 * window) as usize).max(1);
+    if pcm.is_empty() {
+        return Vec::new();
+    }
+    let mut energy = Vec::new();
+    for chunk in pcm.chunks(win) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let sum: f64 = chunk.iter().map(|&s| (s as f64) * (s as f64)).sum();
+        energy.push((sum / chunk.len() as f64).sqrt());
+    }
+    energy
+}
+
+pub fn analyze_clip(item: &MediaItem, style: &StyleConfig) -> Result<ClipAnalysis> {
+    let proxy = decode_gray_proxy(
+        &item.path,
+        Some(style.analysis_fps),
+        style.proxy_width,
+        style.proxy_height,
+    )?;
+    let frames = compute_frame_features(&proxy);
+    let pcm = decode_pcm_mono(&item.path, AUDIO_SAMPLE_RATE).unwrap_or_default();
+    let audio_window = 0.25f64;
+    let audio_rms = compute_audio_energy(&pcm, AUDIO_SAMPLE_RATE, audio_window);
+    Ok(ClipAnalysis {
+        item: item.clone(),
+        frames,
+        fps: proxy.fps,
+        audio_rms,
+        audio_window,
+    })
+}
+
+pub fn analyze_photo(item: &MediaItem, style: &StyleConfig) -> Result<PhotoAnalysis> {
+    let proxy = decode_gray_proxy(&item.path, None, style.proxy_width, style.proxy_height)?;
+    let features = compute_frame_features(&proxy);
+    let sharpness = features.sharpness.first().copied().unwrap_or(0.0);
+    let luma = features.luma.first().copied().unwrap_or(0.0);
+    Ok(PhotoAnalysis {
+        item: item.clone(),
+        sharpness,
+        luma,
+        score: 0.0,
+    })
+}
+
+fn normalized(values: &[f64]) -> Vec<f64> {
+    if values.is_empty() {
+        return Vec::new();
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let p95_index = ((sorted.len() as f64 * 0.95) as usize).min(sorted.len() - 1);
+    let p95 = sorted[p95_index];
+    let max = sorted[sorted.len() - 1];
+    let scale = p95.max(max * 0.5).max(1e-9);
+    values.iter().map(|v| (v / scale).min(1.5)).collect()
+}
+
+fn exposure_penalty(luma: f64) -> f64 {
+    if luma < 0.04 {
+        (0.04 - luma) * 8.0
+    } else if luma > 0.96 {
+        (luma - 0.96) * 8.0
+    } else {
+        0.0
+    }
+}
+
+pub fn score_photo(photo: &mut PhotoAnalysis, all_sharpness: &[f64]) {
+    let scale = {
+        let mut sorted = all_sharpness.to_vec();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        if sorted.is_empty() {
+            1.0
+        } else {
+            sorted[sorted.len() - 1].max(1e-9)
+        }
+    };
+    let sharp = (photo.sharpness / scale).min(1.5);
+    photo.score = sharp - exposure_penalty(photo.luma);
+}
+
+fn slice_average(values: &[f64], from: usize, to: usize) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    let lo = from.min(values.len());
+    let hi = to.min(values.len()).max(lo);
+    if hi <= lo {
+        return 0.0;
+    }
+    values[lo..hi].iter().sum::<f64>() / (hi - lo) as f64
+}
+
+pub fn score_clip_windows(
+    analyses: &[ClipAnalysis],
+    style: &StyleConfig,
+) -> Vec<ScoredWindow> {
+    let mut windows = Vec::new();
+    for (clip_index, analysis) in analyses.iter().enumerate() {
+        let motion = normalized(&analysis.frames.motion);
+        let sharp = normalized(&analysis.frames.sharpness);
+        let audio = normalized(&analysis.audio_rms);
+        let frame_count = analysis.frames.luma.len();
+        if frame_count == 0 {
+            continue;
+        }
+        let duration = analysis.item.duration.max(frame_count as f64 / analysis.fps);
+        let mut start = 0.0;
+        while start + style.window_sec <= duration + 1e-6 {
+            let end = (start + style.window_sec).min(duration);
+            let f0 = (start * analysis.fps) as usize;
+            let f1 = ((end * analysis.fps) as usize).min(frame_count);
+            if f1 <= f0 {
+                break;
+            }
+            let avg = |values: &[f64]| slice_average(values, f0, f1);
+            let a0 = (start / analysis.audio_window) as usize;
+            let a1 = (end / analysis.audio_window) as usize;
+            let audio_avg = if audio.is_empty() || a1 <= a0 {
+                0.0
+            } else {
+                let lo = a0.min(audio.len());
+                let hi = a1.min(audio.len()).max(lo);
+                if hi > lo {
+                    audio[lo..hi].iter().sum::<f64>() / (hi - lo) as f64
+                } else {
+                    0.0
+                }
+            };
+            let luma_avg = avg(&analysis.frames.luma);
+            let motion_avg = avg(&motion);
+            let motion_peak = motion[f0..f1].iter().copied().fold(0.0, f64::max);
+            let sharp_avg = avg(&sharp);
+            let score = 1.0 * motion_avg + 0.6 * motion_peak + 1.2 * audio_avg + 0.4 * sharp_avg
+                - exposure_penalty(luma_avg);
+            windows.push(ScoredWindow {
+                clip_index,
+                start,
+                duration: end - start,
+                score,
+            });
+            start += style.window_step;
+        }
+    }
+    windows
+}
+
+pub fn select_highlight_windows(
+    mut windows: Vec<ScoredWindow>,
+    max_per_clip: usize,
+    limit: usize,
+) -> Vec<ScoredWindow> {
+    windows.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+    let mut per_clip = std::collections::HashMap::<usize, usize>::new();
+    let mut chosen: Vec<ScoredWindow> = Vec::new();
+    'outer: for window in windows {
+        if chosen.len() >= limit {
+            break;
+        }
+        let used = per_clip.get(&window.clip_index).copied().unwrap_or(0);
+        if used >= max_per_clip {
+            continue;
+        }
+        for other in chosen.iter().filter(|o| o.clip_index == window.clip_index) {
+            if (other.start - window.start).abs() < other.duration {
+                continue 'outer;
+            }
+        }
+        *per_clip.entry(window.clip_index).or_insert(0) += 1;
+        chosen.push(window);
+    }
+    chosen
+}
+
+pub fn analyze_items(
+    items: &[MediaItem],
+    style: &StyleConfig,
+    jobs: usize,
+) -> (Vec<ClipAnalysis>, Vec<PhotoAnalysis>) {
+    let mut clips = Vec::new();
+    let mut photos = Vec::new();
+    for chunk in items.chunks(jobs.max(1)) {
+        let results: Vec<_> = std::thread::scope(|scope| {
+            let handles: Vec<_> = chunk
+                .iter()
+                .map(|item| {
+                    scope.spawn(move || match item.kind {
+                        MediaKind::Clip => analyze_clip(item, style).map(AnalysisResult::Clip),
+                        MediaKind::Photo => analyze_photo(item, style).map(AnalysisResult::Photo),
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for (item, result) in chunk.iter().zip(results) {
+            match result {
+                Ok(AnalysisResult::Clip(c)) => clips.push(c),
+                Ok(AnalysisResult::Photo(p)) => photos.push(p),
+                Err(err) => eprintln!("WARN: analysis failed for {}: {err:#}", item.path.display()),
+            }
+        }
+    }
+    clips.sort_by(|a, b| a.item.path.cmp(&b.item.path));
+    photos.sort_by(|a, b| a.item.path.cmp(&b.item.path));
+    let sharpness: Vec<f64> = photos.iter().map(|p| p.sharpness).collect();
+    for photo in photos.iter_mut() {
+        score_photo(photo, &sharpness);
+    }
+    (clips, photos)
+}
+
+enum AnalysisResult {
+    Clip(ClipAnalysis),
+    Photo(PhotoAnalysis),
+}
