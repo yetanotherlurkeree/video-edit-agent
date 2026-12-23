@@ -8,8 +8,8 @@ homeserver CPU can't encode video.
 ## DupeScope duplicate file dashboard
 
 DupeScope is a standalone, local duplicate-file finder with a browser dashboard.
-It requires Python 3.10+ and uses only the standard library—no install, account,
-cloud service, or external JavaScript dependencies.
+It requires Python 3.10+ and uses only the standard library—no package installation,
+account, cloud service, or external JavaScript dependencies.
 
 ```console
 $ python3 -m duplicate_finder --open
@@ -31,6 +31,31 @@ or more absolute folder paths and start the scan. The server binds only to
 - Select the copy to keep in each group, then review the exact permanent
   deletion list. Deletion requires explicit confirmation and revalidates file
   metadata and checksums; changed files are not removed.
+
+### Run as a Linux user service
+
+On Linux with systemd user services, install and start DupeScope without root:
+
+```console
+$ python3 -m duplicate_finder --service install --port 8765
+$ python3 -m duplicate_finder --service status
+$ journalctl --user -u dupescope.service
+```
+
+Installation writes `~/.config/systemd/user/dupescope.service` (or the equivalent
+`XDG_CONFIG_HOME` path), starts the service immediately, and enables it at login.
+It runs as your user with the same file permissions as the foreground app and
+still binds only to `127.0.0.1`. The normal command without `--service` remains
+foreground-only.
+
+To stop, disable, and remove the service:
+
+```console
+$ python3 -m duplicate_finder --service remove
+```
+
+Remove and reinstall the service after moving the project or changing its port.
+Existing unit files are never overwritten.
 
 Run the duplicate-finder tests with:
 
