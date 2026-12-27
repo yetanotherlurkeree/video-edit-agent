@@ -1,0 +1,11 @@
+# Copy this file to videorecap.conf and pass it with --config videorecap.conf.
+# Set AI_ENABLED=true and export the API key named by AI_API_KEY_ENV first:
+#   export MISTRAL_API_KEY='your-key-here'
+
+AI_ENABLED=false
+AI_PROVIDER=mistral
+AI_MODEL=mistral-small-latest
+AI_API_KEY_ENV=MISTRAL_API_KEY
+AI_ENDPOINT=https://api.mistral.ai/v1/chat/completions
+AI_TIMEOUT_SECS=45
+AI_MAX_CANDIDATES=30
