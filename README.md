@@ -102,6 +102,19 @@ inside the input directory by default, so read-only inputs are supported. Use
 resolutions and container extensions are rejected, and the encoded file is
 verified with ffprobe.
 
+### TUI: path browser and scan cancellation
+
+Start the interface with `videorecap --tui`.
+
+- Press **F2** to browse for paths. Use **Up/Down** to move, **Enter** to open a
+  directory or add a file, **A** to add the current directory, and **Esc** to
+  return to the input screen. Reopen the browser to add more locations.
+- Press **Enter** on the input screen to scan in a background worker. While the
+  interface remains responsive, press **Esc** or **S** to stop the scan; **Q**
+  quits the TUI.
+- Manually entered paths can be separated by spaces. Quote paths containing
+  spaces, for example `'/media/my photos' "/media/my videos"`.
+
 ### FLAC, GoPro, and 4K inputs
 
 - **FLAC** works directly for beat detection and as soundtrack through ffmpeg;

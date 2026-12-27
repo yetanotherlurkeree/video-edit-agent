@@ -1,17 +1,22 @@
 use crate::Cli;
 use crate::media::{self, MediaKind};
 use crate::style::StyleConfig;
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use crossterm::event::{self, Event, KeyCode, KeyEvent};
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
 
 #[derive(PartialEq)]
 enum Screen {
     Input,
+    Browser,
+    Scanning,
     Media,
     Music,
     Options,
@@ -35,9 +40,39 @@ struct MediaRow {
     included: bool,
 }
 
+struct BrowserEntry {
+    path: PathBuf,
+    label: String,
+    is_dir: bool,
+}
+
+struct BrowserState {
+    current_dir: PathBuf,
+    entries: Vec<BrowserEntry>,
+    selected: usize,
+}
+
+struct ScanJob {
+    cancel: Arc<AtomicBool>,
+    receiver: mpsc::Receiver<ScanMessage>,
+}
+
+impl Drop for ScanJob {
+    fn drop(&mut self) {
+        self.cancel.store(true, AtomicOrdering::Relaxed);
+    }
+}
+
+enum ScanMessage {
+    Status(String),
+    Finished(Result<Vec<crate::media::MediaItem>>),
+}
+
 struct App {
     screen: Screen,
     input_buffer: String,
+    browser: Option<BrowserState>,
+    scan_job: Option<ScanJob>,
     media: Vec<MediaRow>,
     selected: usize,
     music_buffer: String,
@@ -50,12 +85,71 @@ struct App {
     message: String,
 }
 
+impl BrowserState {
+    fn open(dir: PathBuf) -> Result<Self> {
+        let current_dir = std::fs::canonicalize(&dir).unwrap_or(dir);
+        let mut state = BrowserState {
+            current_dir,
+            entries: Vec::new(),
+            selected: 0,
+        };
+        state.reload()?;
+        Ok(state)
+    }
+
+    fn reload(&mut self) -> Result<()> {
+        let mut entries = Vec::new();
+        if let Some(parent) = self.current_dir.parent() {
+            entries.push(BrowserEntry {
+                path: parent.to_path_buf(),
+                label: "..".to_string(),
+                is_dir: true,
+            });
+        }
+        let mut directories = Vec::new();
+        let mut files = Vec::new();
+        let read_dir = std::fs::read_dir(&self.current_dir)
+            .with_context(|| format!("reading directory {}", self.current_dir.display()))?;
+        for entry in read_dir {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            let path = entry.path();
+            let file_type = entry.file_type()?;
+            if file_type.is_dir() {
+                directories.push(BrowserEntry {
+                    path,
+                    label: format!("{name}/"),
+                    is_dir: true,
+                });
+            } else if file_type.is_file()
+                && let Some(kind) = media::kind_for_path(&path)
+            {
+                files.push(BrowserEntry {
+                    path,
+                    label: format!("[{}] {name}", kind.label()),
+                    is_dir: false,
+                });
+            }
+        }
+        directories.sort_by(|a, b| media::natural_cmp(&a.label, &b.label));
+        files.sort_by(|a, b| media::natural_cmp(&a.label, &b.label));
+        entries.extend(directories);
+        entries.extend(files);
+        self.entries = entries;
+        self.selected = 0;
+        Ok(())
+    }
+}
+
 impl App {
     fn new(cli: &Cli) -> Self {
         let inputs = cli
             .inputs
             .iter()
-            .map(|p| p.to_string_lossy().into_owned())
+            .map(|p| format_input_path(p))
             .collect::<Vec<_>>()
             .join(" ");
         let style_index = StyleConfig::names()
@@ -70,6 +164,8 @@ impl App {
                 inputs
             },
             media: Vec::new(),
+            browser: None,
+            scan_job: None,
             selected: 0,
             music_buffer: cli
                 .music
@@ -94,38 +190,91 @@ impl App {
         }
     }
 
-    fn scan(&mut self) {
+    fn start_scan(&mut self) {
         self.message.clear();
-        let inputs: Vec<PathBuf> = self
-            .input_buffer
-            .split_whitespace()
-            .map(PathBuf::from)
-            .collect();
-        match media::scan_inputs(&inputs) {
-            Ok(paths) if paths.is_empty() => {
-                self.message = "no photos or clips found".to_string();
+        let inputs = match parse_input_paths(&self.input_buffer) {
+            Ok(inputs) => inputs,
+            Err(err) => {
+                self.message = format!("{err:#}");
+                return;
             }
-            Ok(paths) => {
-                let items = media::probe_all(&paths, 4);
-                self.media = items
-                    .into_iter()
-                    .map(|item| MediaRow {
-                        path: item.path,
-                        kind: item.kind,
-                        duration: item.duration,
-                        width: item.width,
-                        height: item.height,
-                        included: true,
-                    })
-                    .collect();
-                self.selected = 0;
-                if self.media.is_empty() {
-                    self.message = "no readable media found".to_string();
-                } else {
-                    self.screen = Screen::Media;
+        };
+        if inputs.is_empty() {
+            self.message = "enter or browse for at least one path".to_string();
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        let (sender, receiver) = mpsc::channel();
+        self.scan_job = Some(ScanJob { cancel, receiver });
+        self.screen = Screen::Scanning;
+        self.message = "scanning directories...".to_string();
+        std::thread::spawn(move || {
+            let result = (|| {
+                let paths = media::scan_inputs_cancellable(&inputs, &worker_cancel)?;
+                let _ = sender.send(ScanMessage::Status(format!(
+                    "probing {} media files...",
+                    paths.len()
+                )));
+                media::probe_all_cancellable(&paths, 4, &worker_cancel)
+            })();
+            let _ = sender.send(ScanMessage::Finished(result));
+        });
+    }
+
+    fn poll_scan(&mut self) {
+        let Some(job) = self.scan_job.as_ref() else {
+            return;
+        };
+        let (message, cancelled) = match job.receiver.try_recv() {
+            Ok(message) => (message, job.cancel.load(AtomicOrdering::Relaxed)),
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.scan_job = None;
+                self.screen = Screen::Input;
+                self.message = "scan worker stopped unexpectedly".to_string();
+                return;
+            }
+        };
+        match message {
+            ScanMessage::Status(status) => self.message = status,
+            ScanMessage::Finished(result) => {
+                self.scan_job = None;
+                self.screen = Screen::Input;
+                if cancelled {
+                    self.message = "scan stopped".to_string();
+                    return;
+                }
+                match result {
+                    Ok(items) if items.is_empty() => {
+                        self.message = "no readable media found".to_string();
+                    }
+                    Ok(items) => {
+                        self.media = items
+                            .into_iter()
+                            .map(|item| MediaRow {
+                                path: item.path,
+                                kind: item.kind,
+                                duration: item.duration,
+                                width: item.width,
+                                height: item.height,
+                                included: true,
+                            })
+                            .collect();
+                        self.selected = 0;
+                        self.message.clear();
+                        self.screen = Screen::Media;
+                    }
+                    Err(err) => self.message = format!("{err:#}"),
                 }
             }
-            Err(err) => self.message = format!("{err:#}"),
+        }
+    }
+
+    fn stop_scan(&mut self) {
+        if let Some(job) = &self.scan_job {
+            job.cancel.store(true, AtomicOrdering::Relaxed);
+            self.message = "stopping scan...".to_string();
         }
     }
 
@@ -156,6 +305,89 @@ impl App {
     }
 }
 
+impl App {
+    fn open_browser(&mut self) {
+        let start = parse_input_paths(&self.input_buffer)
+            .ok()
+            .and_then(|inputs| inputs.first().cloned())
+            .map(|path| {
+                if path.is_dir() {
+                    path
+                } else if path.is_file() {
+                    path.parent().unwrap_or(Path::new(".")).to_path_buf()
+                } else {
+                    path
+                }
+            })
+            .filter(|path| path.is_dir())
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        match BrowserState::open(start) {
+            Ok(browser) => {
+                self.browser = Some(browser);
+                self.screen = Screen::Browser;
+                self.message.clear();
+            }
+            Err(err) => self.message = format!("{err:#}"),
+        }
+    }
+
+    fn close_browser(&mut self) {
+        self.browser = None;
+        self.screen = Screen::Input;
+    }
+
+    fn browser_move(&mut self, down: bool) {
+        let Some(browser) = &mut self.browser else {
+            return;
+        };
+        if browser.entries.is_empty() {
+            return;
+        }
+        if down {
+            browser.selected = (browser.selected + 1).min(browser.entries.len() - 1);
+        } else {
+            browser.selected = browser.selected.saturating_sub(1);
+        }
+    }
+
+    fn browser_activate(&mut self) {
+        let Some(browser) = &self.browser else {
+            return;
+        };
+        let Some(entry) = browser.entries.get(browser.selected) else {
+            return;
+        };
+        let path = entry.path.clone();
+        let is_dir = entry.is_dir;
+        if is_dir {
+            match BrowserState::open(path) {
+                Ok(next) => self.browser = Some(next),
+                Err(err) => self.message = format!("{err:#}"),
+            }
+        } else {
+            self.add_input_path(path);
+        }
+    }
+
+    fn browser_add_current(&mut self) {
+        if let Some(browser) = &self.browser {
+            let path = browser.current_dir.clone();
+            self.add_input_path(path);
+        }
+    }
+
+    fn add_input_path(&mut self, path: PathBuf) {
+        let formatted = format_input_path(&path);
+        if !self.input_buffer.trim().is_empty() {
+            self.input_buffer.push(' ');
+        }
+        self.input_buffer.push_str(&formatted);
+        self.message = format!("added {}", path.display());
+        self.browser = None;
+        self.screen = Screen::Input;
+    }
+}
+
 pub fn run(cli: Cli) -> Result<Option<Cli>> {
     let mut terminal = ratatui::init();
     let result = app_loop(&mut terminal, &cli);
@@ -166,13 +398,23 @@ pub fn run(cli: Cli) -> Result<Option<Cli>> {
 fn app_loop(terminal: &mut ratatui::DefaultTerminal, cli: &Cli) -> Result<Option<Cli>> {
     let mut app = App::new(cli);
     loop {
+        app.poll_scan();
         terminal.draw(|frame| draw(frame, &app))?;
+        if !event::poll(Duration::from_millis(100))? {
+            continue;
+        }
         let Event::Key(key) = event::read()? else {
             continue;
         };
         match app.screen {
             Screen::Input => {
                 if handle_input_screen(&mut app, key)? {
+                    return Ok(None);
+                }
+            }
+            Screen::Browser => handle_browser_screen(&mut app, key),
+            Screen::Scanning => {
+                if handle_scanning_screen(&mut app, key) {
                     return Ok(None);
                 }
             }
@@ -247,12 +489,33 @@ fn handle_text_key(key: KeyEvent, buffer: &mut String) -> bool {
 fn handle_input_screen(app: &mut App, key: KeyEvent) -> Result<bool> {
     match key.code {
         KeyCode::Esc => return Ok(true),
-        KeyCode::Enter => app.scan(),
+        KeyCode::Enter => app.start_scan(),
+        KeyCode::F(2) => app.open_browser(),
         _ => {
             handle_text_key(key, &mut app.input_buffer);
         }
     }
     Ok(false)
+}
+
+fn handle_browser_screen(app: &mut App, key: KeyEvent) {
+    match key.code {
+        KeyCode::Esc => app.close_browser(),
+        KeyCode::Up | KeyCode::Char('k') => app.browser_move(false),
+        KeyCode::Down | KeyCode::Char('j') => app.browser_move(true),
+        KeyCode::Enter => app.browser_activate(),
+        KeyCode::Char('a') => app.browser_add_current(),
+        _ => {}
+    }
+}
+
+fn handle_scanning_screen(app: &mut App, key: KeyEvent) -> bool {
+    match key.code {
+        KeyCode::Char('q') => return true,
+        KeyCode::Esc | KeyCode::Char('s') => app.stop_scan(),
+        _ => {}
+    }
+    false
 }
 
 fn handle_media_screen(app: &mut App, key: KeyEvent) -> bool {
@@ -395,12 +658,16 @@ fn draw(frame: &mut ratatui::Frame, app: &App) {
         .split(frame.area());
     match app.screen {
         Screen::Input => draw_input(frame, app, chunks[0]),
+        Screen::Browser => draw_browser(frame, app, chunks[0]),
+        Screen::Scanning => draw_scanning(frame, app, chunks[0]),
         Screen::Media => draw_media(frame, app, chunks[0]),
         Screen::Music => draw_music(frame, app, chunks[0]),
         Screen::Options => draw_options(frame, app, chunks[0]),
     }
     let hint = match app.screen {
-        Screen::Input => "type one or more files/directories, Enter = scan, Esc = quit",
+        Screen::Input => "type paths or F2 = browse, Enter = scan, Esc = quit",
+        Screen::Browser => "up/down = move, Enter = open/add file, a = add folder, Esc = back",
+        Screen::Scanning => "Esc/s = stop scan, q = quit",
         Screen::Media => "up/down = move, space = include/exclude, a = all, Enter = next, q = quit",
         Screen::Music => {
             "type music path (empty = silent), b = detect beats, Enter = next, Esc = back"
@@ -429,6 +696,45 @@ fn draw_input(frame: &mut ratatui::Frame, app: &App, area: ratatui::layout::Rect
     ];
     frame.render_widget(
         Paragraph::new(text).block(Block::default().borders(Borders::ALL).title("videorecap")),
+        area,
+    );
+}
+
+fn draw_browser(frame: &mut ratatui::Frame, app: &App, area: ratatui::layout::Rect) {
+    let Some(browser) = &app.browser else {
+        return;
+    };
+    let items: Vec<ListItem> = browser
+        .entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            let style = if index == browser.selected {
+                Style::default().bg(Color::DarkGray)
+            } else {
+                Style::default()
+            };
+            ListItem::new(entry.label.clone()).style(style)
+        })
+        .collect();
+    let list = List::new(items).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title(format!("Browse {}", browser.current_dir.display())),
+    );
+    let mut state = ratatui::widgets::ListState::default();
+    state.select(Some(browser.selected));
+    frame.render_stateful_widget(list, area, &mut state);
+}
+
+fn draw_scanning(frame: &mut ratatui::Frame, app: &App, area: ratatui::layout::Rect) {
+    let text = vec![
+        Line::from("Scanning media in a background worker."),
+        Line::from(""),
+        Line::from(app.message.clone()),
+    ];
+    frame.render_widget(
+        Paragraph::new(text).block(Block::default().borders(Borders::ALL).title("Scanning")),
         area,
     );
 }
@@ -510,4 +816,129 @@ fn draw_options(frame: &mut ratatui::Frame, app: &App, area: ratatui::layout::Re
         .collect();
     let list = List::new(items).block(Block::default().borders(Borders::ALL).title("Options"));
     frame.render_widget(list, area);
+}
+
+fn parse_input_paths(input: &str) -> Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    let mut current = String::new();
+    let mut quote = None;
+    let mut token_started = false;
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some('\'') => {
+                token_started = true;
+                if ch == '\'' {
+                    quote = None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            Some('"') => {
+                token_started = true;
+                match ch {
+                    '"' => quote = None,
+                    '\\' => {
+                        if let Some(&next) = chars.peek() {
+                            if next == '"' || next == '\\' || next.is_whitespace() {
+                                current.push(chars.next().unwrap());
+                            } else {
+                                current.push('\\');
+                            }
+                        } else {
+                            current.push('\\');
+                        }
+                    }
+                    _ => current.push(ch),
+                }
+            }
+            _ => match ch {
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    token_started = true;
+                }
+                '\\' => {
+                    token_started = true;
+                    if let Some(&next) = chars.peek() {
+                        if next.is_whitespace() || next == '\'' || next == '"' || next == '\\' {
+                            current.push(chars.next().unwrap());
+                        } else {
+                            current.push('\\');
+                        }
+                    } else {
+                        current.push('\\');
+                    }
+                }
+                c if c.is_whitespace() => {
+                    if token_started && !current.is_empty() {
+                        paths.push(PathBuf::from(std::mem::take(&mut current)));
+                    }
+                    current.clear();
+                    token_started = false;
+                }
+                _ => {
+                    current.push(ch);
+                    token_started = true;
+                }
+            },
+        }
+    }
+    if let Some(delimiter) = quote {
+        bail!("unclosed {delimiter} quote in input paths");
+    }
+    if token_started && !current.is_empty() {
+        paths.push(PathBuf::from(current));
+    }
+    Ok(paths)
+}
+
+fn format_input_path(path: &Path) -> String {
+    let value = path.to_string_lossy();
+    if !value.is_empty()
+        && !value
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch == '\'' || ch == '"' || ch == '\\')
+    {
+        return value.into_owned();
+    }
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn input_paths_support_multiple_and_quoted_paths() {
+        let paths =
+            parse_input_paths("/media/photos '/media/my videos' \"/media/other clips\"").unwrap();
+        assert_eq!(
+            paths,
+            [
+                PathBuf::from("/media/photos"),
+                PathBuf::from("/media/my videos"),
+                PathBuf::from("/media/other clips"),
+            ]
+        );
+    }
+
+    #[test]
+    fn formatted_paths_roundtrip() {
+        let paths = vec![
+            PathBuf::from("/media/my photos"),
+            PathBuf::from("/media/it's here"),
+            PathBuf::from("/media/a\\b"),
+        ];
+        let input = paths
+            .iter()
+            .map(|path| format_input_path(path))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(parse_input_paths(&input).unwrap(), paths);
+    }
+
+    #[test]
+    fn unclosed_quotes_are_rejected() {
+        assert!(parse_input_paths("'/media/unfinished").is_err());
+    }
 }

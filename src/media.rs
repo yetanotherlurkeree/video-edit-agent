@@ -3,6 +3,7 @@ use serde_json::Value;
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 pub const PHOTO_EXTS: &[&str] = &[
     "jpg", "jpeg", "png", "tif", "tiff", "webp", "bmp", "heic", "heif",
@@ -54,15 +55,34 @@ pub fn kind_for_path(path: &Path) -> Option<MediaKind> {
     }
 }
 
+fn check_cancel(cancel: Option<&AtomicBool>) -> Result<()> {
+    if cancel
+        .map(|flag| flag.load(AtomicOrdering::Relaxed))
+        .unwrap_or(false)
+    {
+        bail!("scan cancelled");
+    }
+    Ok(())
+}
+
 pub fn scan_inputs(inputs: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    scan_inputs_impl(inputs, None)
+}
+
+pub fn scan_inputs_cancellable(inputs: &[PathBuf], cancel: &AtomicBool) -> Result<Vec<PathBuf>> {
+    scan_inputs_impl(inputs, Some(cancel))
+}
+
+fn scan_inputs_impl(inputs: &[PathBuf], cancel: Option<&AtomicBool>) -> Result<Vec<PathBuf>> {
     let mut found = Vec::new();
     for input in inputs {
+        check_cancel(cancel)?;
         if input.is_file() {
             if kind_for_path(input).is_some() {
                 found.push(input.clone());
             }
         } else if input.is_dir() {
-            collect_dir(input, &mut found)?;
+            collect_dir(input, &mut found, cancel)?;
         } else {
             bail!("not a file or directory: {}", input.display());
         }
@@ -72,10 +92,12 @@ pub fn scan_inputs(inputs: &[PathBuf]) -> Result<Vec<PathBuf>> {
     Ok(found)
 }
 
-fn collect_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+fn collect_dir(dir: &Path, out: &mut Vec<PathBuf>, cancel: Option<&AtomicBool>) -> Result<()> {
+    check_cancel(cancel)?;
     let entries =
         std::fs::read_dir(dir).with_context(|| format!("reading directory {}", dir.display()))?;
     for entry in entries {
+        check_cancel(cancel)?;
         let entry = entry?;
         let path = entry.path();
         let name = entry.file_name();
@@ -84,7 +106,7 @@ fn collect_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
         }
         let file_type = entry.file_type()?;
         if file_type.is_dir() {
-            collect_dir(&path, out)?;
+            collect_dir(&path, out, cancel)?;
         } else if file_type.is_file() && kind_for_path(&path).is_some() {
             out.push(path);
         }
@@ -148,8 +170,29 @@ pub fn probe_media(path: &Path) -> Result<MediaItem> {
 }
 
 pub fn probe_all(paths: &[PathBuf], jobs: usize) -> Vec<MediaItem> {
+    match probe_all_impl(paths, jobs, None) {
+        Ok(items) => items,
+        Err(_) => unreachable!("an uncancellable probe cannot be cancelled"),
+    }
+}
+
+pub fn probe_all_cancellable(
+    paths: &[PathBuf],
+    jobs: usize,
+    cancel: &AtomicBool,
+) -> Result<Vec<MediaItem>> {
+    probe_all_impl(paths, jobs, Some(cancel))
+}
+
+fn probe_all_impl(
+    paths: &[PathBuf],
+    jobs: usize,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<MediaItem>> {
+    check_cancel(cancel)?;
     let mut items = Vec::new();
     for chunk in paths.chunks(jobs.max(1)) {
+        check_cancel(cancel)?;
         let results: Vec<_> = std::thread::scope(|scope| {
             let handles: Vec<_> = chunk
                 .iter()
@@ -158,13 +201,14 @@ pub fn probe_all(paths: &[PathBuf], jobs: usize) -> Vec<MediaItem> {
             handles.into_iter().map(|h| h.join().unwrap()).collect()
         });
         for (path, result) in chunk.iter().zip(results) {
+            check_cancel(cancel)?;
             match result {
                 Ok(item) => items.push(item),
                 Err(err) => eprintln!("WARN: skipping {}: {err:#}", path.display()),
             }
         }
     }
-    items
+    Ok(items)
 }
 
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
@@ -242,5 +286,12 @@ mod tests {
         assert!(found.iter().any(|path| path.ends_with("photos/photo.jpg")));
         assert!(found.iter().any(|path| path.ends_with("videos/clip.mp4")));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cancelled_scan_and_probe_stop_before_work() {
+        let cancel = AtomicBool::new(true);
+        assert!(scan_inputs_cancellable(&[PathBuf::from(".")], &cancel).is_err());
+        assert!(probe_all_cancellable(&[], 1, &cancel).is_err());
     }
 }
