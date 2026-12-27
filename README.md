@@ -78,6 +78,9 @@ $ videorecap -m ~/music/summer.flac -t "Portugal 2026" ~/media/trips/2026-portug
 # read-only input with an explicit writable output location
 $ videorecap -o /writable/output/portugal.mp4 -m ~/music/summer.flac /readonly/trips/portugal
 
+# combine photos and videos from separate folders
+$ videorecap -m ~/music/summer.flac ~/media/photos ~/media/gopro/videos
+
 # target duration and style
 $ videorecap -s chronicle -d 240 -m ~/music/best-of.mp3 ~/media/trips
 
@@ -89,7 +92,9 @@ $ videorecap styles
 ```
 
 Inputs may be directories (searched recursively) and/or individual files, in
-any mix. Output defaults to `./<name>-recap.mp4` in the **current working
+any mix. Pass multiple inputs as separate arguments, for example
+`videorecap ~/media/photos ~/media/videos`, to combine media from different
+locations. Duplicate files are included only once. Output defaults to `./<name>-recap.mp4` in the **current working
 directory** for a single directory, else `./recap.mp4`; it is never written
 inside the input directory by default, so read-only inputs are supported. Use
 `-o /writable/path/recap.mp4` to choose another destination. Output is **always

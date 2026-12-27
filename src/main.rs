@@ -22,7 +22,7 @@ struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
 
-    /// Photos, clips, or directories (searched recursively) to include
+    /// One or more photos, clips, or directories (searched recursively); mix locations freely
     inputs: Vec<PathBuf>,
 
     /// Soundtrack file; beats are detected and cuts snap to the beat

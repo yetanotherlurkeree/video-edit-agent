@@ -213,3 +213,34 @@ fn take_number(chars: &mut std::iter::Peekable<std::str::Chars>) -> String {
         trimmed.to_string()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scans_and_deduplicates_multiple_media_directories() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "videorecap-scan-test-{}-{unique}",
+            std::process::id()
+        ));
+        let photos = root.join("photos");
+        let videos = root.join("videos");
+        std::fs::create_dir_all(&photos).unwrap();
+        std::fs::create_dir_all(&videos).unwrap();
+        std::fs::write(photos.join("photo.jpg"), b"photo").unwrap();
+        std::fs::write(photos.join("ignored.txt"), b"ignored").unwrap();
+        std::fs::write(videos.join("clip.mp4"), b"clip").unwrap();
+
+        let found = scan_inputs(&[photos.clone(), videos.clone(), photos]).unwrap();
+
+        assert_eq!(found.len(), 2);
+        assert!(found.iter().any(|path| path.ends_with("photos/photo.jpg")));
+        assert!(found.iter().any(|path| path.ends_with("videos/clip.mp4")));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
