@@ -29,7 +29,7 @@ struct Cli {
     #[arg(short, long)]
     music: Option<PathBuf>,
 
-    /// Output .mp4 file, always 1920x1080 H.264 + AAC (default: <dir>/<name>-recap.mp4 for one directory, else ./recap.mp4)
+    /// Output .mp4 file, always 1920x1080 H.264 + AAC (default: ./<name>-recap.mp4 for one directory, else ./recap.mp4)
     #[arg(short, long)]
     output: Option<PathBuf>,
 
@@ -115,7 +115,7 @@ fn default_output(inputs: &[PathBuf]) -> PathBuf {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "recap".to_string());
-        return dir.join(format!("{name}-recap.mp4"));
+        return PathBuf::from(format!("{name}-recap.mp4"));
     }
     PathBuf::from("recap.mp4")
 }
@@ -251,4 +251,28 @@ fn run(cli: Cli) -> Result<()> {
         },
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_directory_output_uses_current_working_directory() {
+        let input = std::env::temp_dir();
+        let name = input.file_name().unwrap().to_string_lossy();
+        let output = default_output(std::slice::from_ref(&input));
+        assert_eq!(output, PathBuf::from(format!("{name}-recap.mp4")));
+        assert!(output.is_relative());
+        assert!(!output.starts_with(&input));
+    }
+
+    #[test]
+    fn multiple_inputs_use_recap_in_current_working_directory() {
+        let input = std::env::temp_dir();
+        assert_eq!(
+            default_output(&[input.clone(), input]),
+            PathBuf::from("recap.mp4")
+        );
+    }
 }
