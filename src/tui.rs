@@ -7,7 +7,9 @@ use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph};
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
@@ -75,6 +77,40 @@ enum ScanMessage {
     Finished(Result<Vec<crate::media::MediaItem>>),
 }
 
+const PREVIEW_WIDTH: usize = 40;
+const PREVIEW_HEIGHT: usize = 20;
+
+struct PreviewImage {
+    rgb: Vec<u8>,
+}
+
+struct PendingPreview {
+    id: u64,
+    path: PathBuf,
+    kind: MediaKind,
+    duration: f64,
+    requested: std::time::Instant,
+}
+
+struct PreviewJob {
+    id: u64,
+    cancel: Arc<AtomicBool>,
+    receiver: mpsc::Receiver<PreviewMessage>,
+}
+
+impl Drop for PreviewJob {
+    fn drop(&mut self) {
+        self.cancel.store(true, AtomicOrdering::Relaxed);
+    }
+}
+
+enum PreviewMessage {
+    Ready {
+        id: u64,
+        result: Result<PreviewImage>,
+    },
+}
+
 struct App {
     screen: Screen,
     input_buffer: String,
@@ -82,6 +118,11 @@ struct App {
     scan_job: Option<ScanJob>,
     media: Vec<MediaRow>,
     selected: usize,
+    preview_job: Option<PreviewJob>,
+    pending_preview: Option<PendingPreview>,
+    preview: Option<PreviewImage>,
+    preview_status: String,
+    preview_request_id: u64,
     music_buffer: String,
     beat_message: String,
     style_index: usize,
@@ -176,6 +217,11 @@ impl App {
             browser: None,
             scan_job: None,
             selected: 0,
+            preview_job: None,
+            pending_preview: None,
+            preview: None,
+            preview_status: "select media for a preview".to_string(),
+            preview_request_id: 0,
             music_buffer: cli
                 .music
                 .as_ref()
@@ -299,6 +345,7 @@ impl App {
                         self.selected = 0;
                         self.message.clear();
                         self.screen = Screen::Media;
+                        self.queue_preview();
                     }
                     Err(err) => self.message = format!("{err:#}"),
                 }
@@ -310,6 +357,86 @@ impl App {
         if let Some(job) = &self.scan_job {
             job.cancel.store(true, AtomicOrdering::Relaxed);
             self.message = "stopping scan...".to_string();
+        }
+    }
+
+    fn queue_preview(&mut self) {
+        self.preview_request_id += 1;
+        let id = self.preview_request_id;
+        self.preview_job = None;
+        self.preview = None;
+        if let Some(row) = self.media.get(self.selected) {
+            self.pending_preview = Some(PendingPreview {
+                id,
+                path: row.path.clone(),
+                kind: row.kind,
+                duration: row.duration,
+                requested: std::time::Instant::now(),
+            });
+            self.preview_status = "loading preview...".to_string();
+        } else {
+            self.pending_preview = None;
+            self.preview_status = "no media selected".to_string();
+        }
+    }
+
+    fn start_preview(&mut self, pending: PendingPreview) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        let (sender, receiver) = mpsc::channel();
+        let id = pending.id;
+        self.preview_job = Some(PreviewJob {
+            id,
+            cancel,
+            receiver,
+        });
+        std::thread::spawn(move || {
+            let result = generate_preview(
+                &pending.path,
+                pending.kind,
+                pending.duration,
+                &worker_cancel,
+            );
+            let _ = sender.send(PreviewMessage::Ready { id, result });
+        });
+    }
+
+    fn poll_preview(&mut self) {
+        let should_start = self
+            .pending_preview
+            .as_ref()
+            .map(|pending| pending.requested.elapsed() >= Duration::from_millis(150))
+            .unwrap_or(false);
+        if should_start {
+            let pending = self.pending_preview.take().unwrap();
+            self.start_preview(pending);
+        }
+        let Some(job) = self.preview_job.as_ref() else {
+            return;
+        };
+        let message = match job.receiver.try_recv() {
+            Ok(message) => message,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.preview_job = None;
+                self.preview_status = "preview worker stopped unexpectedly".to_string();
+                return;
+            }
+        };
+        let PreviewMessage::Ready { id, result } = message;
+        if job.id != id || id != self.preview_request_id {
+            return;
+        }
+        self.preview_job = None;
+        match result {
+            Ok(image) => {
+                self.preview = Some(image);
+                self.preview_status = "preview ready".to_string();
+            }
+            Err(err) => {
+                self.preview = None;
+                self.preview_status = format!("preview failed: {err:#}");
+            }
         }
     }
 
@@ -470,6 +597,75 @@ impl App {
     }
 }
 
+fn generate_preview(
+    path: &Path,
+    kind: MediaKind,
+    duration: f64,
+    cancel: &AtomicBool,
+) -> Result<PreviewImage> {
+    if cancel.load(AtomicOrdering::Relaxed) {
+        bail!("preview cancelled");
+    }
+    let mut command = Command::new("ffmpeg");
+    command.args(["-hide_banner", "-loglevel", "error"]);
+    if kind == MediaKind::Clip {
+        command.arg("-ss").arg(format!("{:.3}", duration / 2.0));
+    }
+    command
+        .arg("-i")
+        .arg(path)
+        .args(["-an", "-frames:v", "1", "-vf"])
+        .arg(format!(
+            "scale={PREVIEW_WIDTH}:{PREVIEW_HEIGHT}:force_original_aspect_ratio=decrease:flags=fast_bilinear,pad={PREVIEW_WIDTH}:{PREVIEW_HEIGHT}:(ow-iw)/2:(oh-ih)/2:black,format=rgb24"
+        ))
+        .args(["-f", "rawvideo", "-"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("starting preview for {}", path.display()))?;
+    let status = loop {
+        if cancel.load(AtomicOrdering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("preview cancelled");
+        }
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_end(&mut stdout)
+        .context("reading preview pixels")?;
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_end(&mut stderr)
+        .context("reading preview errors")?;
+    if !status.success() {
+        bail!(
+            "ffmpeg preview failed: {}",
+            String::from_utf8_lossy(&stderr).trim()
+        );
+    }
+    let expected = PREVIEW_WIDTH * PREVIEW_HEIGHT * 3;
+    if stdout.len() != expected {
+        bail!(
+            "preview returned {} bytes, expected {expected}",
+            stdout.len()
+        );
+    }
+    Ok(PreviewImage { rgb: stdout })
+}
+
 pub fn run(cli: Cli) -> Result<Option<Cli>> {
     let mut terminal = ratatui::init();
     let result = app_loop(&mut terminal, &cli);
@@ -481,6 +677,7 @@ fn app_loop(terminal: &mut ratatui::DefaultTerminal, cli: &Cli) -> Result<Option
     let mut app = App::new(cli);
     loop {
         app.poll_scan();
+        app.poll_preview();
         terminal.draw(|frame| draw(frame, &app))?;
         if !event::poll(Duration::from_millis(100))? {
             continue;
@@ -604,11 +801,19 @@ fn handle_media_screen(app: &mut App, key: KeyEvent) -> bool {
     match key.code {
         KeyCode::Char('q') | KeyCode::Esc => return true,
         KeyCode::Up | KeyCode::Char('k') => {
+            let previous = app.selected;
             app.selected = app.selected.saturating_sub(1);
+            if app.selected != previous {
+                app.queue_preview();
+            }
         }
         KeyCode::Down | KeyCode::Char('j') => {
+            let previous = app.selected;
             if app.selected + 1 < app.media.len() {
                 app.selected += 1;
+            }
+            if app.selected != previous {
+                app.queue_preview();
             }
         }
         KeyCode::Char(' ') => {
@@ -766,7 +971,9 @@ fn draw(frame: &mut ratatui::Frame, app: &App) {
             _ => "up/down = move, Enter = open/add file, a = add folder, Esc = back",
         },
         Screen::Scanning => "Esc/s = stop scan, q = quit",
-        Screen::Media => "up/down = move, space = include/exclude, a = all, Enter = next, q = quit",
+        Screen::Media => {
+            "up/down = move + preview, space = include/exclude, a = all, Enter = next, q = quit"
+        }
         Screen::Music => {
             "type music path (empty = silent), b = detect beats, Enter = next, Esc = back"
         }
@@ -842,13 +1049,21 @@ fn draw_scanning(frame: &mut ratatui::Frame, app: &App, area: ratatui::layout::R
 }
 
 fn draw_media(frame: &mut ratatui::Frame, app: &App, area: ratatui::layout::Rect) {
+    let columns = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+        .split(area);
     let items: Vec<ListItem> = app
         .media
         .iter()
         .enumerate()
         .map(|(i, row)| {
             let mark = if row.included { "[x]" } else { "[ ]" };
-            let name = row.path.to_string_lossy();
+            let name = row
+                .path
+                .file_name()
+                .map(|name| name.to_string_lossy())
+                .unwrap_or_else(|| row.path.to_string_lossy());
             let content = format!(
                 "{mark} {:<5} {:>7.1}s {:>9} {name}",
                 row.kind.label(),
@@ -863,12 +1078,89 @@ fn draw_media(frame: &mut ratatui::Frame, app: &App, area: ratatui::layout::Rect
             ListItem::new(content).style(style)
         })
         .collect();
-    let list = List::new(items).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(format!("Media ({} files)", app.media.len())),
+    let list = List::new(items).block(Block::default().borders(Borders::ALL).title(format!(
+        "Media ({} files, {}/{})",
+        app.media.len(),
+        app.selected + 1,
+        app.media.len()
+    )));
+    let mut state = ratatui::widgets::ListState::default();
+    state.select((!app.media.is_empty()).then_some(app.selected));
+    frame.render_stateful_widget(list, columns[0], &mut state);
+    draw_media_preview(frame, app, columns[1]);
+}
+
+fn draw_media_preview(frame: &mut ratatui::Frame, app: &App, area: ratatui::layout::Rect) {
+    let Some(row) = app.media.get(app.selected) else {
+        frame.render_widget(
+            Paragraph::new("no media selected").block(Block::default().borders(Borders::ALL)),
+            area,
+        );
+        return;
+    };
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(7), Constraint::Min(3)])
+        .split(area);
+    let filename = row
+        .path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| row.path.display().to_string());
+    let metadata = vec![
+        Line::from(filename),
+        Line::from(row.path.display().to_string()),
+        Line::from(format!(
+            "{} | {}x{} | {:.1}s",
+            row.kind.label(),
+            row.width,
+            row.height,
+            row.duration
+        )),
+        Line::from(if row.included { "included" } else { "excluded" }),
+        Line::from(app.preview_status.clone()),
+    ];
+    frame.render_widget(
+        Paragraph::new(metadata).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title("Selected media"),
+        ),
+        rows[0],
     );
-    frame.render_widget(list, area);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title("Frame preview");
+    let inner = block.inner(rows[1]);
+    frame.render_widget(block, rows[1]);
+    let Some(preview) = &app.preview else {
+        frame.render_widget(Paragraph::new("no preview available"), inner);
+        return;
+    };
+    let width = (inner.width as usize).min(PREVIEW_WIDTH);
+    let height = (inner.height as usize).min(PREVIEW_HEIGHT / 2);
+    let lines: Vec<Line> = (0..height)
+        .map(|y| {
+            let spans = (0..width)
+                .map(|x| {
+                    let top = ((y * 2) * PREVIEW_WIDTH + x) * 3;
+                    let bottom = ((y * 2 + 1) * PREVIEW_WIDTH + x) * 3;
+                    Span::styled(
+                        "▀",
+                        Style::default()
+                            .fg(preview_color(&preview.rgb, top))
+                            .bg(preview_color(&preview.rgb, bottom)),
+                    )
+                })
+                .collect::<Vec<_>>();
+            Line::from(spans)
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn preview_color(rgb: &[u8], index: usize) -> Color {
+    Color::Rgb(rgb[index], rgb[index + 1], rgb[index + 2])
 }
 
 fn draw_music(frame: &mut ratatui::Frame, app: &App, area: ratatui::layout::Rect) {
