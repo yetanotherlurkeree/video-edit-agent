@@ -1,12 +1,12 @@
 use crate::ai::{self, AiCandidate, AiConfig};
 use crate::analysis::{
-    ClipAnalysis, PhotoAnalysis, ScoredWindow, analyze_items, score_clip_windows,
-    select_highlight_windows,
+    AnalysisPhase, ClipAnalysis, PhotoAnalysis, ScoredWindow, analyze_items, hashes_similar,
+    score_clip_windows, select_highlight_windows,
 };
 use crate::beats::BeatGrid;
 use crate::media::{MediaItem, natural_cmp};
 use crate::style::{SegmentOrder, StyleConfig};
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use std::collections::HashSet;
 use std::path::PathBuf;
 
@@ -41,7 +41,7 @@ pub struct PlannedSegment {
 pub struct EditPlan {
     pub segments: Vec<PlannedSegment>,
     pub total_duration: f64,
-    pub music: Option<PathBuf>,
+    pub music: Vec<PathBuf>,
     pub beat_grid: Option<BeatGrid>,
     pub style: StyleConfig,
     pub title: Option<String>,
@@ -53,9 +53,10 @@ pub struct PlanRequest {
     pub items: Vec<MediaItem>,
     pub ai: AiConfig,
     pub style: StyleConfig,
-    pub music: Option<PathBuf>,
+    pub music: Vec<PathBuf>,
     pub beat_grid: Option<BeatGrid>,
     pub target_duration: Option<f64>,
+    pub duration_music: bool,
     pub title: Option<String>,
     pub jobs: usize,
     pub beat_snap: bool,
@@ -87,6 +88,7 @@ impl CandidateItem {
                 audio_energy: None,
                 sharpness: Some(photo.normalized_sharpness),
                 luma: Some(photo.luma),
+                landscape: Some(photo.item.is_landscape()),
             },
             SelectedItem::Clip(window) => AiCandidate {
                 id: self.id.clone(),
@@ -99,6 +101,7 @@ impl CandidateItem {
                 audio_energy: Some(window.audio_energy),
                 sharpness: Some(window.sharpness),
                 luma: Some(window.luma),
+                landscape: None,
             },
         }
     }
@@ -111,10 +114,13 @@ fn media_file_name(path: &std::path::Path) -> String {
 }
 
 impl SelectedItem {
-    fn sort_key(&self) -> (String, f64) {
+    fn sort_key(&self, clips: &[ClipAnalysis]) -> (String, f64) {
         match self {
             SelectedItem::Photo(p) => (p.item.path.to_string_lossy().into_owned(), 0.0),
-            SelectedItem::Clip(w) => (String::new(), w.start),
+            SelectedItem::Clip(w) => (
+                clips[w.clip_index].item.path.to_string_lossy().into_owned(),
+                w.start,
+            ),
         }
     }
 
@@ -123,6 +129,17 @@ impl SelectedItem {
             SelectedItem::Photo(p) => p.score,
             SelectedItem::Clip(w) => w.score,
         }
+    }
+
+    fn hash(&self) -> u64 {
+        match self {
+            SelectedItem::Photo(photo) => photo.hash,
+            SelectedItem::Clip(window) => window.hash,
+        }
+    }
+
+    fn is_clip(&self) -> bool {
+        matches!(self, SelectedItem::Clip(_))
     }
 }
 
@@ -137,19 +154,29 @@ pub fn build_plan(request: PlanRequest) -> Result<EditPlan> {
         request.items.len(),
         request.jobs
     );
-    let started = std::time::Instant::now();
+    let mut current_phase = AnalysisPhase::QuickScan;
+    let mut phase_started = std::time::Instant::now();
     let mut last_update = std::time::Instant::now();
-    let (clips, mut photos) =
-        analyze_items(&request.items, &style, request.jobs, |completed, total| {
-            if completed == total || last_update.elapsed() >= std::time::Duration::from_millis(200)
-            {
-                eprintln!(
-                    "analysing {}",
-                    crate::progress_status(completed, total, started)
-                );
-                last_update = std::time::Instant::now();
-            }
-        });
+    let (clips, mut photos) = analyze_items(&request.items, &style, request.jobs, |progress| {
+        if progress.phase != current_phase {
+            current_phase = progress.phase;
+            phase_started = std::time::Instant::now();
+            last_update = phase_started;
+        }
+        if progress.completed == progress.total
+            || last_update.elapsed() >= std::time::Duration::from_millis(200)
+        {
+            let phase = match progress.phase {
+                AnalysisPhase::QuickScan => "quick scan",
+                AnalysisPhase::FullAnalysis => "full analysis",
+            };
+            eprintln!(
+                "{phase} {}",
+                crate::progress_status(progress.completed, progress.total, phase_started)
+            );
+            last_update = std::time::Instant::now();
+        }
+    });
     if clips.is_empty() && photos.is_empty() {
         bail!("nothing usable: all media failed analysis");
     }
@@ -164,11 +191,18 @@ pub fn build_plan(request: PlanRequest) -> Result<EditPlan> {
         None => (style.photo_sec, style.clip_sec),
     };
 
-    let target = match request.target_duration {
-        Some(t) => t.clamp(30.0, 900.0),
-        None => style
-            .default_duration
-            .clamp(style.min_duration, style.max_duration),
+    let target = if request.duration_music {
+        request
+            .target_duration
+            .context("music duration requires a soundtrack")?
+            .max(0.1)
+    } else {
+        match request.target_duration {
+            Some(t) => t.clamp(30.0, 900.0),
+            None => style
+                .default_duration
+                .clamp(style.min_duration, style.max_duration),
+        }
     };
 
     let title_d = if request.title.is_some() {
@@ -201,24 +235,34 @@ pub fn build_plan(request: PlanRequest) -> Result<EditPlan> {
             .partial_cmp(&a.score)
             .unwrap_or(std::cmp::Ordering::Equal)
     });
-    let photo_candidates: Vec<CandidateItem> = photos
-        .iter()
-        .enumerate()
-        .map(|(index, photo)| CandidateItem {
-            id: format!("p{index}"),
-            item: SelectedItem::Photo(photo.clone()),
-        })
-        .collect();
-    let selected_windows =
-        select_highlight_windows(windows, style.max_highlights_per_clip, usize::MAX);
-    let clip_candidates: Vec<CandidateItem> = selected_windows
-        .iter()
-        .enumerate()
-        .map(|(index, window)| CandidateItem {
-            id: format!("c{index}"),
-            item: SelectedItem::Clip(window.clone()),
-        })
-        .collect();
+    let photo_candidates = deduplicate_candidates(
+        photos
+            .iter()
+            .enumerate()
+            .map(|(index, photo)| CandidateItem {
+                id: format!("p{index}"),
+                item: SelectedItem::Photo(photo.clone()),
+            })
+            .collect(),
+        style.similarity_threshold,
+    );
+    let selected_windows = select_highlight_windows(
+        windows,
+        style.max_highlights_per_clip,
+        usize::MAX,
+        style.similarity_threshold,
+    );
+    let clip_candidates = deduplicate_candidates(
+        selected_windows
+            .iter()
+            .enumerate()
+            .map(|(index, window)| CandidateItem {
+                id: format!("c{index}"),
+                item: SelectedItem::Clip(window.clone()),
+            })
+            .collect(),
+        style.similarity_threshold,
+    );
 
     let ai_candidates: Vec<AiCandidate> = photo_candidates
         .iter()
@@ -260,17 +304,15 @@ pub fn build_plan(request: PlanRequest) -> Result<EditPlan> {
             .map(|selection| selection.clips.as_slice()),
     );
 
-    let ordered_photos = if ai_ordered {
-        selected_photos
-    } else {
-        order_items(selected_photos, style.order)
-    };
-    let ordered_clips = if ai_ordered {
-        selected_clips
-    } else {
-        order_items(selected_clips, style.order)
-    };
-    let sequenced = interleave(ordered_photos, ordered_clips);
+    let sequenced = sequence_items(
+        selected_photos,
+        selected_clips,
+        style.order,
+        ai_ordered,
+        &clips,
+    );
+    let sequenced = deduplicate_selected(sequenced, style.similarity_threshold);
+    let sequenced = avoid_clip_photo_clip(sequenced);
 
     let mut segments = Vec::new();
     if request.title.is_some() {
@@ -321,6 +363,9 @@ pub fn build_plan(request: PlanRequest) -> Result<EditPlan> {
     if segments.is_empty() {
         bail!("plan is empty after fitting segments to source durations");
     }
+    if request.duration_music {
+        fit_segments_to_target(&mut segments, target, &mut warnings);
+    }
     let total_duration = segments.iter().map(|s| s.duration).sum();
     let ai_status = if !request.ai.enabled {
         "disabled".to_string()
@@ -339,6 +384,46 @@ pub fn build_plan(request: PlanRequest) -> Result<EditPlan> {
         title: request.title,
         warnings,
     })
+}
+
+fn fit_segments_to_target(
+    segments: &mut Vec<PlannedSegment>,
+    target: f64,
+    warnings: &mut Vec<String>,
+) {
+    let total: f64 = segments.iter().map(|segment| segment.duration).sum();
+    if total > target {
+        while segments.len() > 1 && segments.len() as f64 * 0.1 > target {
+            segments.pop();
+        }
+        let total: f64 = segments.iter().map(|segment| segment.duration).sum();
+        let scale = target / total;
+        for segment in segments.iter_mut() {
+            segment.duration *= scale;
+        }
+        warnings.push("segment durations scaled to match the soundtrack length".to_string());
+    } else if total < target {
+        let remaining = target - total;
+        if segments
+            .last()
+            .map(|segment| segment.kind != PlannedKind::Clip)
+            .unwrap_or(false)
+        {
+            segments.last_mut().unwrap().duration += remaining;
+        } else {
+            let template = segments.last().unwrap().clone();
+            let mut remaining = remaining;
+            while remaining > 1e-6 {
+                let duration = remaining.min(template.duration);
+                segments.push(PlannedSegment {
+                    duration,
+                    ..template.clone()
+                });
+                remaining -= duration;
+            }
+            warnings.push("last clip window repeated to match the soundtrack length".to_string());
+        }
+    }
 }
 
 fn choose_items(
@@ -373,6 +458,34 @@ fn choose_items(
     selected
 }
 
+fn deduplicate_candidates(candidates: Vec<CandidateItem>, threshold: u32) -> Vec<CandidateItem> {
+    let mut accepted: Vec<CandidateItem> = Vec::new();
+    for candidate in candidates {
+        if accepted
+            .iter()
+            .any(|other| hashes_similar(candidate.item.hash(), other.item.hash(), threshold))
+        {
+            continue;
+        }
+        accepted.push(candidate);
+    }
+    accepted
+}
+
+fn deduplicate_selected(items: Vec<SelectedItem>, threshold: u32) -> Vec<SelectedItem> {
+    let mut accepted: Vec<SelectedItem> = Vec::new();
+    for item in items {
+        if accepted
+            .iter()
+            .any(|other| hashes_similar(item.hash(), other.hash(), threshold))
+        {
+            continue;
+        }
+        accepted.push(item);
+    }
+    accepted
+}
+
 fn fit_clip_window(
     window: &ScoredWindow,
     source_duration: f64,
@@ -391,7 +504,36 @@ fn fit_clip_window(
     (in_point, duration)
 }
 
-fn order_items(mut items: Vec<SelectedItem>, order: SegmentOrder) -> Vec<SelectedItem> {
+fn sequence_items(
+    photos: Vec<SelectedItem>,
+    clips: Vec<SelectedItem>,
+    order: SegmentOrder,
+    ai_ordered: bool,
+    analyses: &[ClipAnalysis],
+) -> Vec<SelectedItem> {
+    if !ai_ordered && order == SegmentOrder::Chronological {
+        let mut items = photos;
+        items.extend(clips);
+        return order_items(items, order, analyses);
+    }
+    let ordered_photos = if ai_ordered {
+        photos
+    } else {
+        order_items(photos, order, analyses)
+    };
+    let ordered_clips = if ai_ordered {
+        clips
+    } else {
+        order_items(clips, order, analyses)
+    };
+    interleave(ordered_photos, ordered_clips)
+}
+
+fn order_items(
+    mut items: Vec<SelectedItem>,
+    order: SegmentOrder,
+    analyses: &[ClipAnalysis],
+) -> Vec<SelectedItem> {
     match order {
         SegmentOrder::Score => items.sort_by(|a, b| {
             b.score()
@@ -399,8 +541,8 @@ fn order_items(mut items: Vec<SelectedItem>, order: SegmentOrder) -> Vec<Selecte
                 .unwrap_or(std::cmp::Ordering::Equal)
         }),
         SegmentOrder::Chronological => items.sort_by(|a, b| {
-            let (path_a, start_a) = a.sort_key();
-            let (path_b, start_b) = b.sort_key();
+            let (path_a, start_a) = a.sort_key(analyses);
+            let (path_b, start_b) = b.sort_key(analyses);
             natural_cmp(&path_a, &path_b).then_with(|| {
                 start_a
                     .partial_cmp(&start_b)
@@ -435,6 +577,21 @@ fn interleave(photos: Vec<SelectedItem>, clips: Vec<SelectedItem>) -> Vec<Select
     result
 }
 
+fn avoid_clip_photo_clip(items: Vec<SelectedItem>) -> Vec<SelectedItem> {
+    let mut result: Vec<SelectedItem> = Vec::with_capacity(items.len());
+    for item in items {
+        let clip_photo_clip = item.is_clip()
+            && result.len() >= 2
+            && result[result.len() - 2].is_clip()
+            && !result[result.len() - 1].is_clip();
+        if clip_photo_clip {
+            result.pop();
+        }
+        result.push(item);
+    }
+    result
+}
+
 pub fn print_plan(plan: &EditPlan) {
     println!(
         "Style     : {} ({} segments, {:.0}s)",
@@ -449,8 +606,10 @@ pub fn print_plan(plan: &EditPlan) {
             g.bpm, g.period, g.offset, g.confidence
         );
     }
-    if let Some(m) = &plan.music {
-        println!("Music     : {}", m.display());
+    if !plan.music.is_empty() {
+        for (index, music) in plan.music.iter().enumerate() {
+            println!("Music {}   : {}", index + 1, music.display());
+        }
     }
     if let Some(t) = &plan.title {
         println!("Title     : {t}");
@@ -473,5 +632,194 @@ pub fn print_plan(plan: &EditPlan) {
     }
     for warning in &plan.warnings {
         eprintln!("WARN: {warning}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::media::MediaKind;
+
+    fn media_item(path: &str, kind: MediaKind) -> MediaItem {
+        MediaItem {
+            path: PathBuf::from(path),
+            kind,
+            duration: if kind == MediaKind::Clip { 6.0 } else { 0.0 },
+            width: 1920,
+            height: 1080,
+        }
+    }
+
+    fn photo_item(path: &str, hash: u64, score: f64) -> SelectedItem {
+        SelectedItem::Photo(PhotoAnalysis {
+            item: media_item(path, MediaKind::Photo),
+            sharpness: 0.5,
+            normalized_sharpness: 0.5,
+            luma: 0.5,
+            score,
+            hash,
+        })
+    }
+
+    fn clip_item(clip_index: usize, start: f64, hash: u64, score: f64) -> SelectedItem {
+        SelectedItem::Clip(ScoredWindow {
+            clip_index,
+            start,
+            duration: 2.0,
+            score,
+            motion: 0.02,
+            audio_energy: 0.0,
+            sharpness: 0.5,
+            luma: 0.5,
+            hash,
+        })
+    }
+
+    fn clip_analysis(path: &str) -> ClipAnalysis {
+        ClipAnalysis {
+            item: media_item(path, MediaKind::Clip),
+            frames: Default::default(),
+            fps: 1.0,
+            audio_rms: Vec::new(),
+            audio_window: 0.25,
+        }
+    }
+
+    fn item_path(item: &SelectedItem, analyses: &[ClipAnalysis]) -> String {
+        match item {
+            SelectedItem::Photo(photo) => photo.item.path.to_string_lossy().into_owned(),
+            SelectedItem::Clip(window) => analyses[window.clip_index]
+                .item
+                .path
+                .to_string_lossy()
+                .into_owned(),
+        }
+    }
+
+    fn segment(kind: PlannedKind, duration: f64) -> PlannedSegment {
+        PlannedSegment {
+            kind,
+            source: None,
+            in_point: 0.0,
+            duration,
+            score: 0.0,
+            zoom_in: true,
+        }
+    }
+
+    #[test]
+    fn ai_candidates_include_orientation_for_photos_only() {
+        let analyses = vec![clip_analysis("clip.mp4")];
+        let landscape = CandidateItem {
+            id: "p1".to_string(),
+            item: photo_item("landscape.jpg", 1, 1.0),
+        }
+        .to_ai_candidate(&analyses);
+        assert_eq!(landscape.landscape, Some(true));
+
+        let mut portrait_item = photo_item("portrait.jpg", 100, 1.0);
+        let SelectedItem::Photo(photo) = &mut portrait_item else {
+            unreachable!()
+        };
+        photo.item.width = 1080;
+        photo.item.height = 1920;
+        let portrait = CandidateItem {
+            id: "p2".to_string(),
+            item: portrait_item,
+        }
+        .to_ai_candidate(&analyses);
+        assert_eq!(portrait.landscape, Some(false));
+
+        let clip = CandidateItem {
+            id: "c1".to_string(),
+            item: clip_item(0, 0.0, 200, 1.0),
+        }
+        .to_ai_candidate(&analyses);
+        assert_eq!(clip.landscape, None);
+    }
+
+    #[test]
+    fn deduplication_spans_photos_and_clips_and_can_be_disabled() {
+        let items = vec![
+            photo_item("001.jpg", 0b1010, 1.0),
+            clip_item(0, 0.0, 0b1011, 2.0),
+            photo_item("002.jpg", u64::MAX, 3.0),
+        ];
+        let selected = deduplicate_selected(items.clone(), 1);
+        assert_eq!(selected.len(), 2);
+        assert!(!selected[0].is_clip());
+        assert!(!selected[1].is_clip());
+        assert_eq!(deduplicate_selected(items, 0).len(), 3);
+    }
+
+    #[test]
+    fn clip_photo_clip_pattern_drops_only_the_middle_photo() {
+        let items = vec![
+            clip_item(0, 0.0, 1, 1.0),
+            photo_item("001.jpg", 100, 1.0),
+            clip_item(1, 2.0, 200, 1.0),
+            photo_item("003.jpg", 300, 1.0),
+        ];
+        let selected = avoid_clip_photo_clip(items);
+        assert_eq!(selected.len(), 3);
+        assert!(selected[0].is_clip());
+        assert!(selected[1].is_clip());
+        assert!(!selected[2].is_clip());
+        let SelectedItem::Clip(first) = &selected[0] else {
+            unreachable!()
+        };
+        let SelectedItem::Clip(second) = &selected[1] else {
+            unreachable!()
+        };
+        assert_eq!((first.start, second.start), (0.0, 2.0));
+        assert!(
+            !selected.windows(3).any(|window| {
+                window[0].is_clip() && !window[1].is_clip() && window[2].is_clip()
+            })
+        );
+    }
+
+    #[test]
+    fn chronological_sequence_sorts_photos_and_clips_together() {
+        let analyses = vec![clip_analysis("002.mp4"), clip_analysis("001.mp4")];
+        let photos = vec![
+            photo_item("003.jpg", 1, 1.0),
+            photo_item("000.jpg", 100, 1.0),
+        ];
+        let clips = vec![clip_item(0, 1.0, 200, 1.0), clip_item(1, 0.0, 300, 1.0)];
+        let selected = sequence_items(photos, clips, SegmentOrder::Chronological, false, &analyses);
+        let paths: Vec<String> = selected
+            .iter()
+            .map(|item| item_path(item, &analyses))
+            .collect();
+        assert_eq!(paths, ["000.jpg", "001.mp4", "002.mp4", "003.jpg"]);
+    }
+
+    #[test]
+    fn music_target_scales_long_plans() {
+        let mut segments = vec![
+            segment(PlannedKind::Photo, 2.0),
+            segment(PlannedKind::Clip, 4.0),
+        ];
+        fit_segments_to_target(&mut segments, 3.0, &mut Vec::new());
+        assert_eq!(segments[0].duration, 1.0);
+        assert_eq!(segments[1].duration, 2.0);
+    }
+
+    #[test]
+    fn music_target_extends_a_photo() {
+        let mut segments = vec![segment(PlannedKind::Photo, 2.0)];
+        fit_segments_to_target(&mut segments, 5.0, &mut Vec::new());
+        assert_eq!(segments[0].duration, 5.0);
+    }
+
+    #[test]
+    fn music_target_repeats_the_last_clip_window() {
+        let mut segments = vec![segment(PlannedKind::Clip, 2.0)];
+        fit_segments_to_target(&mut segments, 5.0, &mut Vec::new());
+        assert_eq!(segments.len(), 3);
+        let total: f64 = segments.iter().map(|segment| segment.duration).sum();
+        assert!((total - 5.0).abs() < 1e-6);
+        assert_eq!(segments.last().unwrap().duration, 1.0);
     }
 }

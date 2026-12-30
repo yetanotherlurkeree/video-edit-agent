@@ -103,6 +103,7 @@ pub struct AiCandidate {
     pub audio_energy: Option<f64>,
     pub sharpness: Option<f64>,
     pub luma: Option<f64>,
+    pub landscape: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -144,7 +145,7 @@ pub fn choose_candidates(
         "messages": [
             {
                 "role": "system",
-                "content": "You direct short personal video recaps. Select and order editing candidates using only the supplied metadata and analysis signals. Return only one JSON object with keys photos, clips and note. photos and clips are arrays of existing candidate IDs in desired order, without duplicates. Select at most the requested counts. Favor variety, pacing, strong moments, sharp images and good exposure. Do not invent IDs and do not claim to have watched the media."
+                "content": "You direct short personal video recaps. Select and order editing candidates using only the supplied metadata and analysis signals. Return only one JSON object with keys photos, clips and note. photos and clips are arrays of existing candidate IDs in desired order, without duplicates. Select at most the requested counts. Favor variety, pacing, strong moments, sharp images and good exposure. Prefer landscape photos without excluding portrait photos solely for orientation. Do not invent IDs and do not claim to have watched the media."
             },
             {
                 "role": "user",
@@ -281,6 +282,7 @@ mod tests {
             audio_energy: None,
             sharpness: Some(0.5),
             luma: Some(0.5),
+            landscape: Some(true),
         }];
         let selection = AiSelection {
             photos: vec!["p9".to_string()],

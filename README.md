@@ -18,18 +18,36 @@ to stay usable on slow machines.
 
 ### What makes the edit "smart" (no model needed)
 
-- Every clip is decoded once to a tiny grey proxy (default 128×96 @ 8 fps)
-  plus mono 8 kHz audio. In Rust it then computes per-frame **motion**, 
-  **sharpness** (Laplacian energy), **exposure**, and per-window **audio
-  energy**. Candidate windows are scored from these signals; the best
-  non-overlapping windows become the highlights.
+- Large collections are uniformly presampled to at most 512 clips **before**
+  ffprobe. A quick scan compares two small frames per clip (20% and 80%), then
+  only the best 64 clips receive the full 128×96 @ 8 fps proxy and mono 8 kHz
+  audio analysis. `ANALYSIS_SCAN_LIMIT` and `ANALYSIS_CLIP_LIMIT` control both
+  stages; `0` makes either stage exhaustive. Presampling is a heuristic and can
+  miss a highlight outside the sample, so raise the limits or use `0` when
+  exhaustive quality is more important than speed.
+- Full analysis computes per-frame **motion**, **sharpness** (Laplacian energy),
+  **exposure**, a 64-bit perceptual hash, and per-window **audio energy**.
+  Candidate windows are scored from these signals; the best non-overlapping
+  windows become the highlights. Static windows and extreme-motion windows are
+  excluded, excessive motion is penalized, and windows with calmer cut edges
+  score better.
+- Similar photos and clip windows are filtered with the perceptual hash before
+  selection, including duplicates across photos and clips. The default maximum
+  Hamming distance is 6; set `SIMILARITY_THRESHOLD=0` to disable this filter.
+- Montage sequencing avoids clip–photo–clip by removing the middle photo and
+  targets 55% clips / 45% photos before other constraints are applied.
 - Photos are scored on sharpness and exposure, so blurry or black frames sink
-  to the bottom.
+  to the bottom. Landscape photos receive a 0.35 score bonus, while portrait
+  and square photos remain eligible. Display rotation metadata (90°/270°) is
+  respected, and black proxy-padding is excluded from sharpness measurement.
+- People detection and people counting are not performed.
 - **Beat detection**: onset-strength autocorrelation estimates BPM and phase
   of the soundtrack. Segment durations are quantized to whole beats and the
   music is seeked to the first beat, so every cut lands on the beat.
-- Styles control pacing and ordering: `montage` (fast, score-ordered),
-  `chronicle` (slower, chronological), `slideshow` (photo-forward).
+- Styles control pacing and ordering: `montage` (fast, score-ordered by
+  default), `chronicle` (slower, chronological), `slideshow` (photo-forward).
+  Montage can instead use `--chronological`, which sorts photos and clips
+  together by natural path order and then by clip in-point.
 
 ### Install
 
@@ -75,6 +93,9 @@ $ videorecap --dry-run -m ~/music/summer.flac ~/media/trips/2026-portugal
 # render a beat-matched recap (default style: montage; FLAC needs no conversion)
 $ videorecap -m ~/music/summer.flac -t "Portugal 2026" ~/media/trips/2026-portugal
 
+# concatenate two soundtracks and match their total duration
+$ videorecap --duration-music -m ~/music/one.flac -m ~/music/two.mp3 -t "Portugal" ~/media/trips
+
 # read-only input with an explicit writable output location
 $ videorecap -o /writable/output/portugal.mp4 -m ~/music/summer.flac /readonly/trips/portugal
 
@@ -83,6 +104,9 @@ $ videorecap -m ~/music/summer.flac ~/media/photos ~/media/gopro/videos
 
 # target duration and style
 $ videorecap -s chronicle -d 240 -m ~/music/best-of.mp3 ~/media/trips
+
+# montage with one chronological sequence across both photos and clips
+$ videorecap --chronological -m ~/music/summer.flac ~/media/trips
 
 # inspect the detected beat grid of a song
 $ videorecap beats ~/music/summer.mp3
@@ -94,15 +118,18 @@ $ videorecap styles
 Inputs may be directories (searched recursively) and/or individual files, in
 any mix. Pass multiple inputs as separate arguments, for example
 `videorecap ~/media/photos ~/media/videos`, to combine media from different
-locations. Duplicate files are included only once. Output defaults to `./<name>-recap.mp4` in the **current working
-directory** for a single directory, else `./recap.mp4`; it is never written
-inside the input directory by default, so read-only inputs are supported. Use
-`-o /writable/path/recap.mp4` to choose another destination. Output is **always
-1920×1080 H.264 + AAC in an `.mp4` container** with `+faststart`. Other output
-resolutions and container extensions are rejected, and the encoded file is
-verified with ffprobe. Before a non-dry-run render, the destination is checked
-for writability **before media probing or encoding starts**. The check preserves
-existing files and removes its temporary write probe afterwards.
+locations. Duplicate files are included only once. Default output is written in
+the **current working directory** as `./<YYYYMMDD>-<Title>-<Style>-vN.mp4`, using
+the UTC date. The title comes from `--title`, the input directory, or `recap`;
+the style comes from the selected style. `N` starts at `v1` and increases past
+the highest existing version in that directory. An explicit `-o` keeps its custom
+filename. Output is never written inside the input directory by default, so
+read-only inputs are supported. Output is **always 1920×1080 H.264 + AAC in an
+`.mp4` container** with `+faststart`. Other output resolutions and container
+extensions are rejected, and the encoded file is verified with ffprobe. Before a
+non-dry-run render, the destination is checked for writability **before media
+probing or encoding starts**. The check preserves existing files and removes its
+temporary write probe afterwards.
 
 ### TUI: browsers, scan cancellation, and progress
 
@@ -112,24 +139,44 @@ Start the interface with `videorecap --tui`.
   **Enter** to open a directory or add a file, **A** to add the current directory,
   and **Esc** to return. Reopen the browser to add more locations.
 - On the options screen, select **Output** and press **F2** to browse for an
-  output directory. **Enter** opens a directory and **A** selects it while
-  preserving the MP4 filename.
+  output directory. **Enter** opens a directory and **A** selects it. Automatic
+  mode applies the dated title/style/version filename; typing a custom output
+  path disables automatic naming.
+- On the music screen, press **F2** to browse for audio. **Enter** adds typed
+  paths or moves on when the input is empty, **Delete** removes the selected
+  track, and **F4** detects the first track's beat grid. Multiple tracks are
+  concatenated in selection order and looped as one playlist when necessary.
+  **Ctrl+Q** quits without interfering with typed characters.
+- On **Duration**, press **Enter** to toggle between fixed seconds and the total
+  soundtrack length. Music-length mode scales long plans and extends a final
+  photo/title or repeats the last clip window when more duration is needed.
+- On **Style**, press **Enter** to toggle chronological ordering for `montage`.
+  Changing to another style turns this option off.
 - Pressing **Enter** on **Render** first checks that the output is writable. An
   error stays visible in the TUI and prevents analysis and encoding from starting.
 - Press **Enter** on the input screen to scan in a background worker. While the
   interface remains responsive, press **Esc** or **S** to stop the scan; **Q**
   quits the TUI.
 - Probing, analysis, and rendering show completed/total counts, percentages,
-  elapsed time, and an estimated ETA. Directory scanning shows directory/file
-  counts because its total is not known in advance. ETA is an estimate based on
-  the current average speed.
+  elapsed time, and an estimated ETA. Quick scan and full analysis have separate
+  ETA timers. Directory scanning shows directory/file counts because its total
+  is not known in advance. ETA is an estimate based on the current average speed.
+- The media list scrolls to keep the selection visible. The right panel shows
+  the selected file's metadata and an RGB preview: one larger image for a photo,
+  or a 3×2 contactsheet with six timestamped frames for a clip. Previews are
+  generated asynchronously with ffmpeg; stale requests are cancelled when the
+  selection moves quickly.
 - Manually entered paths can be separated by spaces. Quote paths containing
-  spaces, for example `'/media/my photos' "/media/my videos"`.
+  spaces, for example `'/media/my photos' "/media/my videos"`. Title and Output
+  use an explicit text-input mode: every character is inserted without triggering
+  option shortcuts.
 
 ### FLAC, GoPro, and 4K inputs
 
 - **FLAC** works directly for beat detection and as soundtrack through ffmpeg;
-  no intermediate WAV is needed. The MP4 soundtrack is encoded as AAC.
+  no intermediate WAV is needed. Multiple `-m` options form a playlist in the
+  given order; the beat grid uses the first track. The MP4 soundtrack is encoded
+  as AAC.
 - GoPro `MP4`/`MOV` inputs, including 4K and 1080p H.264/HEVC, are supported when
   the installed ffmpeg has the corresponding decoder.
 - A permanent downscaled copy of large GoPro files is **not needed**. Analysis
@@ -154,15 +201,16 @@ $ videorecap --config videorecap.conf -m ~/music/summer.mp3 ~/media/trips
 
 The same `--config` option works with `--tui` and `--dry-run`. The model receives
 only candidate filenames, timestamps, durations, local scores, and analysis
-signals (motion, audio energy, sharpness, and luma). **Photos, videos, and audio
-are not uploaded.** `AI_MAX_CANDIDATES` limits the candidate list per media type
-to control latency and token usage.
+signals (motion, audio energy, sharpness, luma, and photo orientation).
+**Photos, videos, and audio are not uploaded.** `AI_MAX_CANDIDATES` limits the
+candidate list per media type to control latency and token usage.
 
 For `montage` (score ordering), the returned order is used for selection and
-sequencing. For `chronicle` and `slideshow`, Mistral selects candidates but the
-style keeps chronological ordering. Missing API keys, network errors, invalid
-JSON, and unknown candidate IDs produce a warning and fall back to the local
-selection. The plan report shows whether AI was applied or the fallback was used.
+sequencing. For chronological `montage`, `chronicle`, and `slideshow`, Mistral
+selects candidates but the local planner keeps chronological ordering. Missing
+API keys, network errors, invalid JSON, and unknown candidate IDs produce a
+warning and fall back to the local selection. The plan report shows whether AI
+was applied or the fallback was used.
 
 Config keys: `AI_ENABLED`, `AI_PROVIDER=mistral`, `AI_MODEL`, `AI_API_KEY_ENV`,
 `AI_ENDPOINT`, `AI_TIMEOUT_SECS`, and `AI_MAX_CANDIDATES`. Use `AI_API_KEY_ENV`
@@ -174,13 +222,15 @@ rather than putting a key directly in the config file.
   parallel (`--jobs`, default min(CPU count, 4)), then concatenated and muxed
   with the soundtrack without a second video encode. `--final-encode` trades
   speed for overall fade in/out.
-- `--analysis-fps 4` halves analysis decode work; `--encoder-threads N` caps
-  x264 threads per job; `--jobs 1` gives a single-job, low-memory run.
+- `--analysis-fps 4` halves full-analysis decode work; lower
+  `ANALYSIS_SCAN_LIMIT` and `ANALYSIS_CLIP_LIMIT` reduce the number of clips
+  analyzed. `--encoder-threads N` caps x264 threads per job; `--jobs 1` gives a
+  single-job, low-memory run.
 - Keep the required 1080p output, but use `X264_PRESET=ultrafast` and the default
   `SCALE_FLAGS=fast_bilinear` in a custom style for slower CPUs.
-- The target duration is content-limited: if the selected highlights cannot
-  fill it (few inputs, `max_highlights_per_clip` caps), the video ends
-  earlier rather than repeating shots.
+- The target duration is content-limited in fixed-duration mode: if the selected
+  highlights cannot fill it, the video ends earlier rather than repeating shots.
+  Music-length mode instead fits the plan to the total soundtrack duration.
 
 ### Styles
 
@@ -190,7 +240,8 @@ Built-ins: `montage`, `chronicle`, `slideshow`. Custom styles use the same
 specific keys: `PHOTO_BEATS`, `CLIP_BEATS` (segment lengths in beats),
 `MIN_DURATION`, `MAX_DURATION`, `DEFAULT_DURATION`, `PHOTO_RATIO`,
 `MAX_HIGHLIGHTS_PER_CLIP`, `WINDOW_SEC`, `WINDOW_STEP`, `ORDER`
-(`score|chronological`), `ANALYSIS_FPS`, `PROXY_WIDTH`, `PROXY_HEIGHT`, and
+(`score|chronological`), `ANALYSIS_FPS`, `ANALYSIS_SCAN_LIMIT`,
+`ANALYSIS_CLIP_LIMIT`, `SIMILARITY_THRESHOLD`, `PROXY_WIDTH`, `PROXY_HEIGHT`, and
 `SCALE_FLAGS` (`fast_bilinear`, `bilinear`, `bicubic`, or `lanczos`). `W` and `H`
 may be present for compatibility but must remain `1920` and `1080`.
 Pass a style with `-s name` (found in `./styles` or next to the binary) or

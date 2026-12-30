@@ -12,6 +12,9 @@ pub const CLIP_EXTS: &[&str] = &[
     "mp4", "mov", "mkv", "webm", "avi", "m4v", "3gp", "3g2", "mpg", "mpeg", "mts", "m2ts", "mod",
     "ts",
 ];
+pub const AUDIO_EXTS: &[&str] = &[
+    "mp3", "flac", "wav", "m4a", "aac", "ogg", "opus", "wma", "aiff", "aif",
+];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MediaKind {
@@ -37,6 +40,12 @@ pub struct MediaItem {
     pub height: u32,
 }
 
+impl MediaItem {
+    pub fn is_landscape(&self) -> bool {
+        self.width > self.height
+    }
+}
+
 pub fn extension_of(path: &Path) -> String {
     path.extension()
         .and_then(|e| e.to_str())
@@ -53,6 +62,47 @@ pub fn kind_for_path(path: &Path) -> Option<MediaKind> {
     } else {
         None
     }
+}
+
+pub fn is_audio_file(path: &Path) -> bool {
+    AUDIO_EXTS.contains(&extension_of(path).as_str())
+}
+
+pub fn audio_duration(path: &Path) -> Result<f64> {
+    let output = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+        ])
+        .arg(path)
+        .output()
+        .with_context(|| format!("running ffprobe on {}", path.display()))?;
+    if !output.status.success() {
+        bail!(
+            "ffprobe failed for {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse::<f64>()
+        .with_context(|| format!("invalid audio duration for {}", path.display()))
+}
+
+pub fn music_duration(paths: &[PathBuf]) -> Result<f64> {
+    if paths.is_empty() {
+        bail!("no soundtrack files selected");
+    }
+    let mut total = 0.0;
+    for path in paths {
+        total += audio_duration(path)?;
+    }
+    Ok(total)
 }
 
 fn check_cancel(cancel: Option<&AtomicBool>) -> Result<()> {
@@ -148,6 +198,71 @@ fn collect_dir(
     Ok(())
 }
 
+pub fn uniform_sample_indices(total: usize, limit: usize) -> Vec<usize> {
+    if limit == 0 || total <= limit {
+        return (0..total).collect();
+    }
+    if limit == 1 {
+        return vec![total / 2];
+    }
+    (0..limit)
+        .map(|index| index * (total - 1) / (limit - 1))
+        .collect()
+}
+
+pub fn presample_clip_paths(paths: &[PathBuf], limit: usize) -> Vec<PathBuf> {
+    let clip_count = paths
+        .iter()
+        .filter(|path| kind_for_path(path) == Some(MediaKind::Clip))
+        .count();
+    if limit == 0 || clip_count <= limit {
+        return paths.to_vec();
+    }
+    let mut selected = vec![false; paths.len()];
+    let samples = uniform_sample_indices(clip_count, limit);
+    let mut clip_index = 0;
+    for (index, path) in paths.iter().enumerate() {
+        match kind_for_path(path) {
+            Some(MediaKind::Photo) => selected[index] = true,
+            Some(MediaKind::Clip) => {
+                if samples.binary_search(&clip_index).is_ok() {
+                    selected[index] = true;
+                }
+                clip_index += 1;
+            }
+            None => selected[index] = true,
+        }
+    }
+    paths
+        .iter()
+        .zip(selected)
+        .filter(|(_, selected)| *selected)
+        .map(|(path, _)| path.clone())
+        .collect()
+}
+
+fn display_dimensions(stream: &Value, width: u32, height: u32) -> (u32, u32) {
+    let side_data_rotation = stream["side_data_list"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find_map(|side_data| {
+            side_data["rotation"]
+                .as_i64()
+                .or_else(|| side_data["rotation"].as_f64().map(|value| value as i64))
+        });
+    let tag_rotation = stream["tags"]["rotate"]
+        .as_str()
+        .and_then(|value| value.parse::<i64>().ok())
+        .or_else(|| stream["tags"]["rotate"].as_i64());
+    let rotation = side_data_rotation.or(tag_rotation).unwrap_or(0);
+    if matches!(rotation.rem_euclid(360), 90 | 270) {
+        (height, width)
+    } else {
+        (width, height)
+    }
+}
+
 pub fn probe_media(path: &Path) -> Result<MediaItem> {
     let kind = kind_for_path(path)
         .with_context(|| format!("unsupported media type: {}", path.display()))?;
@@ -179,6 +294,7 @@ pub fn probe_media(path: &Path) -> Result<MediaItem> {
             if stream["codec_type"] == "video" && width == 0 {
                 width = stream["width"].as_u64().unwrap_or(0) as u32;
                 height = stream["height"].as_u64().unwrap_or(0) as u32;
+                (width, height) = display_dimensions(stream, width, height);
                 stream_duration = stream["duration"]
                     .as_str()
                     .and_then(|d| d.parse::<f64>().ok());
@@ -351,5 +467,47 @@ mod tests {
         let cancel = AtomicBool::new(true);
         assert!(scan_inputs_progress(&[PathBuf::from(".")], &cancel, |_| {}).is_err());
         assert!(probe_all_progress(&[], 1, &cancel, |_, _| {}).is_err());
+    }
+
+    #[test]
+    fn display_dimensions_account_for_quarter_turn_rotation() {
+        let side_data = serde_json::json!({"side_data_list": [{"rotation": -90}]});
+        assert_eq!(display_dimensions(&side_data, 1920, 1080), (1080, 1920));
+
+        let tag = serde_json::json!({"tags": {"rotate": "270"}});
+        assert_eq!(display_dimensions(&tag, 1920, 1080), (1080, 1920));
+
+        let upside_down = serde_json::json!({"side_data_list": [{"rotation": 180}]});
+        assert_eq!(display_dimensions(&upside_down, 1920, 1080), (1920, 1080));
+        assert_eq!(
+            display_dimensions(&serde_json::json!({}), 1080, 1920),
+            (1080, 1920)
+        );
+    }
+
+    #[test]
+    fn presampling_is_uniform_and_keeps_all_photos() {
+        assert_eq!(uniform_sample_indices(10, 3), [0, 4, 9]);
+        assert_eq!(uniform_sample_indices(10, 1), [5]);
+        let mut paths: Vec<PathBuf> = (0..10)
+            .map(|index| PathBuf::from(format!("clip-{index:02}.mp4")))
+            .collect();
+        paths.push(PathBuf::from("photo-0.jpg"));
+        paths.push(PathBuf::from("photo-1.jpg"));
+        let sampled = presample_clip_paths(&paths, 3);
+        let names: Vec<String> = sampled
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "clip-00.mp4",
+                "clip-04.mp4",
+                "clip-09.mp4",
+                "photo-0.jpg",
+                "photo-1.jpg"
+            ]
+        );
     }
 }
