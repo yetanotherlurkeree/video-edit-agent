@@ -144,9 +144,10 @@ Start the interface with `videorecap --tui`.
   ETA timers. Directory scanning shows directory/file counts because its total
   is not known in advance. ETA is an estimate based on the current average speed.
 - The media list scrolls to keep the selection visible. The right panel shows
-  the selected file's metadata and an RGB frame preview: the first frame for a
-  photo and the midpoint for a clip. Previews are generated asynchronously with
-  ffmpeg; stale requests are cancelled when the selection moves quickly.
+  the selected file's metadata and an RGB preview: one larger image for a photo,
+  or a 3×2 contactsheet with six timestamped frames for a clip. Previews are
+  generated asynchronously with ffmpeg; stale requests are cancelled when the
+  selection moves quickly.
 - Manually entered paths can be separated by spaces. Quote paths containing
   spaces, for example `'/media/my photos' "/media/my videos"`. Title and Output
   use an explicit text-input mode: every character is inserted without triggering

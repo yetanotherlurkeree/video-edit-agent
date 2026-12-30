@@ -80,9 +80,18 @@ enum ScanMessage {
 
 const PREVIEW_WIDTH: usize = 40;
 const PREVIEW_HEIGHT: usize = 20;
+const VIDEO_THUMB_WIDTH: usize = 16;
+const VIDEO_THUMB_HEIGHT: usize = 10;
+const VIDEO_PREVIEW_FRACTIONS: [f64; 6] = [0.08, 0.24, 0.40, 0.56, 0.72, 0.88];
 
-struct PreviewImage {
+enum PreviewImage {
+    Photo { rgb: Vec<u8> },
+    Video { frames: Vec<PreviewFrame> },
+}
+
+struct PreviewFrame {
     rgb: Vec<u8>,
+    label: String,
 }
 
 struct PendingPreview {
@@ -765,22 +774,91 @@ fn generate_preview(
     duration: f64,
     cancel: &AtomicBool,
 ) -> Result<PreviewImage> {
-    if cancel.load(AtomicOrdering::Relaxed) {
-        bail!("preview cancelled");
+    match kind {
+        MediaKind::Photo => generate_photo_preview(path, cancel),
+        MediaKind::Clip => generate_video_preview(path, duration, cancel),
     }
+}
+
+fn generate_photo_preview(path: &Path, cancel: &AtomicBool) -> Result<PreviewImage> {
     let mut command = Command::new("ffmpeg");
-    command.args(["-hide_banner", "-loglevel", "error"]);
-    if kind == MediaKind::Clip {
-        command.arg("-ss").arg(format!("{:.3}", duration / 2.0));
-    }
     command
-        .arg("-i")
+        .args(["-hide_banner", "-loglevel", "error", "-i"])
         .arg(path)
         .args(["-an", "-frames:v", "1", "-vf"])
         .arg(format!(
             "scale={PREVIEW_WIDTH}:{PREVIEW_HEIGHT}:force_original_aspect_ratio=decrease:flags=fast_bilinear,pad={PREVIEW_WIDTH}:{PREVIEW_HEIGHT}:(ow-iw)/2:(oh-ih)/2:black,format=rgb24"
         ))
-        .args(["-f", "rawvideo", "-"])
+        .args(["-f", "rawvideo", "-"]);
+    let rgb = run_preview_command(
+        &mut command,
+        path,
+        cancel,
+        PREVIEW_WIDTH * PREVIEW_HEIGHT * 3,
+    )?;
+    Ok(PreviewImage::Photo { rgb })
+}
+
+fn generate_video_preview(path: &Path, duration: f64, cancel: &AtomicBool) -> Result<PreviewImage> {
+    let timestamps = VIDEO_PREVIEW_FRACTIONS.map(|fraction| fraction * duration.max(0.1));
+    let mut command = Command::new("ffmpeg");
+    command.args(["-hide_banner", "-loglevel", "error"]);
+    for timestamp in timestamps {
+        command
+            .arg("-ss")
+            .arg(format!("{timestamp:.3}"))
+            .arg("-i")
+            .arg(path);
+    }
+    command.arg("-an");
+    let mut filters = Vec::new();
+    for index in 0..timestamps.len() {
+        filters.push(format!(
+            "[{index}:v]trim=end_frame=1,scale={VIDEO_THUMB_WIDTH}:{VIDEO_THUMB_HEIGHT}:force_original_aspect_ratio=decrease:flags=fast_bilinear,pad={VIDEO_THUMB_WIDTH}:{VIDEO_THUMB_HEIGHT}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,format=rgb24[v{index}]"
+        ));
+    }
+    let inputs = (0..timestamps.len())
+        .map(|index| format!("[v{index}]"))
+        .collect::<String>();
+    filters.push(format!(
+        "{inputs}concat=n={}:v=1:a=0,format=rgb24",
+        timestamps.len()
+    ));
+    command
+        .args(["-filter_complex"])
+        .arg(filters.join(";"))
+        .args([
+            "-frames:v",
+            &timestamps.len().to_string(),
+            "-vsync",
+            "0",
+            "-f",
+            "rawvideo",
+            "-",
+        ]);
+    let frame_bytes = VIDEO_THUMB_WIDTH * VIDEO_THUMB_HEIGHT * 3;
+    let bytes = run_preview_command(&mut command, path, cancel, frame_bytes * timestamps.len())?;
+    let frames = bytes
+        .chunks(frame_bytes)
+        .zip(timestamps)
+        .map(|(rgb, timestamp)| PreviewFrame {
+            rgb: rgb.to_vec(),
+            label: format!("{timestamp:.1}s"),
+        })
+        .collect();
+    Ok(PreviewImage::Video { frames })
+}
+
+fn run_preview_command(
+    command: &mut Command,
+    path: &Path,
+    cancel: &AtomicBool,
+    expected: usize,
+) -> Result<Vec<u8>> {
+    if cancel.load(AtomicOrdering::Relaxed) {
+        bail!("preview cancelled");
+    }
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -818,14 +896,13 @@ fn generate_preview(
             String::from_utf8_lossy(&stderr).trim()
         );
     }
-    let expected = PREVIEW_WIDTH * PREVIEW_HEIGHT * 3;
     if stdout.len() != expected {
         bail!(
             "preview returned {} bytes, expected {expected}",
             stdout.len()
         );
     }
-    Ok(PreviewImage { rgb: stdout })
+    Ok(stdout)
 }
 
 pub fn run(cli: Cli) -> Result<Option<Cli>> {
@@ -1364,15 +1441,26 @@ fn draw_media_preview(frame: &mut ratatui::Frame, app: &App, area: ratatui::layo
     );
     let block = Block::default()
         .borders(Borders::ALL)
-        .title("Frame preview");
+        .title(if row.kind == MediaKind::Clip {
+            "Video frames (6)"
+        } else {
+            "Photo preview"
+        });
     let inner = block.inner(rows[1]);
     frame.render_widget(block, rows[1]);
     let Some(preview) = &app.preview else {
         frame.render_widget(Paragraph::new("no preview available"), inner);
         return;
     };
-    let width = (inner.width as usize).min(PREVIEW_WIDTH);
-    let height = (inner.height as usize).min(PREVIEW_HEIGHT / 2);
+    match preview {
+        PreviewImage::Photo { rgb } => render_photo_preview(frame, inner, rgb),
+        PreviewImage::Video { frames } => render_video_preview(frame, inner, frames),
+    }
+}
+
+fn render_photo_preview(frame: &mut ratatui::Frame, area: ratatui::layout::Rect, rgb: &[u8]) {
+    let width = (area.width as usize).min(PREVIEW_WIDTH);
+    let height = (area.height as usize).min(PREVIEW_HEIGHT / 2);
     let lines: Vec<Line> = (0..height)
         .map(|y| {
             let spans = (0..width)
@@ -1382,15 +1470,65 @@ fn draw_media_preview(frame: &mut ratatui::Frame, app: &App, area: ratatui::layo
                     Span::styled(
                         "▀",
                         Style::default()
-                            .fg(preview_color(&preview.rgb, top))
-                            .bg(preview_color(&preview.rgb, bottom)),
+                            .fg(preview_color(rgb, top))
+                            .bg(preview_color(rgb, bottom)),
                     )
                 })
                 .collect::<Vec<_>>();
             Line::from(spans)
         })
         .collect();
-    frame.render_widget(Paragraph::new(lines), inner);
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+fn render_video_preview(
+    frame: &mut ratatui::Frame,
+    area: ratatui::layout::Rect,
+    frames: &[PreviewFrame],
+) {
+    let mut lines = Vec::new();
+    for row in 0..2 {
+        let mut labels = Vec::new();
+        for column in 0..3 {
+            if let Some(frame) = frames.get(row * 3 + column) {
+                labels.push(Span::raw(format!(
+                    "{:<width$}",
+                    frame.label,
+                    width = VIDEO_THUMB_WIDTH
+                )));
+            } else {
+                labels.push(Span::raw(" ".repeat(VIDEO_THUMB_WIDTH)));
+            }
+            if column < 2 {
+                labels.push(Span::raw("  "));
+            }
+        }
+        lines.push(Line::from(labels));
+        for y in 0..VIDEO_THUMB_HEIGHT / 2 {
+            let mut spans = Vec::new();
+            for column in 0..3 {
+                if let Some(frame) = frames.get(row * 3 + column) {
+                    for x in 0..VIDEO_THUMB_WIDTH {
+                        let top = ((y * 2) * VIDEO_THUMB_WIDTH + x) * 3;
+                        let bottom = ((y * 2 + 1) * VIDEO_THUMB_WIDTH + x) * 3;
+                        spans.push(Span::styled(
+                            "▀",
+                            Style::default()
+                                .fg(preview_color(&frame.rgb, top))
+                                .bg(preview_color(&frame.rgb, bottom)),
+                        ));
+                    }
+                } else {
+                    spans.push(Span::raw(" ".repeat(VIDEO_THUMB_WIDTH)));
+                }
+                if column < 2 {
+                    spans.push(Span::raw("  "));
+                }
+            }
+            lines.push(Line::from(spans));
+        }
+    }
+    frame.render_widget(Paragraph::new(lines), area);
 }
 
 fn preview_color(rgb: &[u8], index: usize) -> Color {
