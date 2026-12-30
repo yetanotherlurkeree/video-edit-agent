@@ -65,24 +65,46 @@ fn check_cancel(cancel: Option<&AtomicBool>) -> Result<()> {
     Ok(())
 }
 
+#[derive(Default)]
+pub struct ScanProgress {
+    pub directories: usize,
+    pub files: usize,
+    pub current: PathBuf,
+}
+
 pub fn scan_inputs(inputs: &[PathBuf]) -> Result<Vec<PathBuf>> {
-    scan_inputs_impl(inputs, None)
+    scan_inputs_impl(inputs, None, &mut |_| {})
 }
 
-pub fn scan_inputs_cancellable(inputs: &[PathBuf], cancel: &AtomicBool) -> Result<Vec<PathBuf>> {
-    scan_inputs_impl(inputs, Some(cancel))
+pub fn scan_inputs_progress<F>(
+    inputs: &[PathBuf],
+    cancel: &AtomicBool,
+    mut progress: F,
+) -> Result<Vec<PathBuf>>
+where
+    F: FnMut(&ScanProgress),
+{
+    scan_inputs_impl(inputs, Some(cancel), &mut progress)
 }
 
-fn scan_inputs_impl(inputs: &[PathBuf], cancel: Option<&AtomicBool>) -> Result<Vec<PathBuf>> {
+fn scan_inputs_impl(
+    inputs: &[PathBuf],
+    cancel: Option<&AtomicBool>,
+    progress: &mut dyn FnMut(&ScanProgress),
+) -> Result<Vec<PathBuf>> {
     let mut found = Vec::new();
+    let mut state = ScanProgress::default();
     for input in inputs {
         check_cancel(cancel)?;
         if input.is_file() {
             if kind_for_path(input).is_some() {
                 found.push(input.clone());
+                state.files += 1;
+                state.current = input.clone();
+                progress(&state);
             }
         } else if input.is_dir() {
-            collect_dir(input, &mut found, cancel)?;
+            collect_dir(input, &mut found, cancel, &mut state, progress)?;
         } else {
             bail!("not a file or directory: {}", input.display());
         }
@@ -92,8 +114,17 @@ fn scan_inputs_impl(inputs: &[PathBuf], cancel: Option<&AtomicBool>) -> Result<V
     Ok(found)
 }
 
-fn collect_dir(dir: &Path, out: &mut Vec<PathBuf>, cancel: Option<&AtomicBool>) -> Result<()> {
+fn collect_dir(
+    dir: &Path,
+    out: &mut Vec<PathBuf>,
+    cancel: Option<&AtomicBool>,
+    state: &mut ScanProgress,
+    progress: &mut dyn FnMut(&ScanProgress),
+) -> Result<()> {
     check_cancel(cancel)?;
+    state.directories += 1;
+    state.current = dir.to_path_buf();
+    progress(state);
     let entries =
         std::fs::read_dir(dir).with_context(|| format!("reading directory {}", dir.display()))?;
     for entry in entries {
@@ -106,9 +137,12 @@ fn collect_dir(dir: &Path, out: &mut Vec<PathBuf>, cancel: Option<&AtomicBool>) 
         }
         let file_type = entry.file_type()?;
         if file_type.is_dir() {
-            collect_dir(&path, out, cancel)?;
+            collect_dir(&path, out, cancel, state, &mut *progress)?;
         } else if file_type.is_file() && kind_for_path(&path).is_some() {
-            out.push(path);
+            out.push(path.clone());
+            state.files += 1;
+            state.current = path;
+            progress(state);
         }
     }
     Ok(())
@@ -169,28 +203,37 @@ pub fn probe_media(path: &Path) -> Result<MediaItem> {
     })
 }
 
-pub fn probe_all(paths: &[PathBuf], jobs: usize) -> Vec<MediaItem> {
-    match probe_all_impl(paths, jobs, None) {
+pub fn probe_all_with_progress<F>(paths: &[PathBuf], jobs: usize, mut progress: F) -> Vec<MediaItem>
+where
+    F: FnMut(usize, usize),
+{
+    match probe_all_impl(paths, jobs, None, &mut progress) {
         Ok(items) => items,
         Err(_) => unreachable!("an uncancellable probe cannot be cancelled"),
     }
 }
 
-pub fn probe_all_cancellable(
+pub fn probe_all_progress<F>(
     paths: &[PathBuf],
     jobs: usize,
     cancel: &AtomicBool,
-) -> Result<Vec<MediaItem>> {
-    probe_all_impl(paths, jobs, Some(cancel))
+    mut progress: F,
+) -> Result<Vec<MediaItem>>
+where
+    F: FnMut(usize, usize),
+{
+    probe_all_impl(paths, jobs, Some(cancel), &mut progress)
 }
 
 fn probe_all_impl(
     paths: &[PathBuf],
     jobs: usize,
     cancel: Option<&AtomicBool>,
+    progress: &mut dyn FnMut(usize, usize),
 ) -> Result<Vec<MediaItem>> {
     check_cancel(cancel)?;
     let mut items = Vec::new();
+    let mut completed = 0;
     for chunk in paths.chunks(jobs.max(1)) {
         check_cancel(cancel)?;
         let results: Vec<_> = std::thread::scope(|scope| {
@@ -206,6 +249,8 @@ fn probe_all_impl(
                 Ok(item) => items.push(item),
                 Err(err) => eprintln!("WARN: skipping {}: {err:#}", path.display()),
             }
+            completed += 1;
+            progress(completed, paths.len());
         }
     }
     Ok(items)
@@ -280,9 +325,22 @@ mod tests {
         std::fs::write(photos.join("ignored.txt"), b"ignored").unwrap();
         std::fs::write(videos.join("clip.mp4"), b"clip").unwrap();
 
-        let found = scan_inputs(&[photos.clone(), videos.clone(), photos]).unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut directories = 0;
+        let mut files = 0;
+        let found = scan_inputs_progress(
+            &[photos.clone(), videos.clone(), photos],
+            &cancel,
+            |progress| {
+                directories = progress.directories;
+                files = progress.files;
+            },
+        )
+        .unwrap();
 
         assert_eq!(found.len(), 2);
+        assert_eq!(directories, 3);
+        assert_eq!(files, 3);
         assert!(found.iter().any(|path| path.ends_with("photos/photo.jpg")));
         assert!(found.iter().any(|path| path.ends_with("videos/clip.mp4")));
         std::fs::remove_dir_all(root).unwrap();
@@ -291,7 +349,7 @@ mod tests {
     #[test]
     fn cancelled_scan_and_probe_stop_before_work() {
         let cancel = AtomicBool::new(true);
-        assert!(scan_inputs_cancellable(&[PathBuf::from(".")], &cancel).is_err());
-        assert!(probe_all_cancellable(&[], 1, &cancel).is_err());
+        assert!(scan_inputs_progress(&[PathBuf::from(".")], &cancel, |_| {}).is_err());
+        assert!(probe_all_progress(&[], 1, &cancel, |_, _| {}).is_err());
     }
 }

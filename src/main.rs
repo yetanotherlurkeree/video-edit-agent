@@ -108,6 +108,43 @@ fn default_encoder_threads(jobs: usize) -> u32 {
     }
 }
 
+pub(crate) fn format_seconds(seconds: f64) -> String {
+    if seconds >= 3600.0 {
+        format!(
+            "{}h {:02}m",
+            seconds as u64 / 3600,
+            (seconds as u64 % 3600) / 60
+        )
+    } else if seconds >= 60.0 {
+        format!("{}m {:02}s", seconds as u64 / 60, seconds as u64 % 60)
+    } else {
+        format!("{seconds:.1}s")
+    }
+}
+
+pub(crate) fn progress_status(
+    completed: usize,
+    total: usize,
+    started: std::time::Instant,
+) -> String {
+    let elapsed = started.elapsed().as_secs_f64();
+    let percent = if total == 0 {
+        0.0
+    } else {
+        completed as f64 * 100.0 / total as f64
+    };
+    let eta = if completed == 0 || total <= completed {
+        0.0
+    } else {
+        elapsed / completed as f64 * (total - completed) as f64
+    };
+    format!(
+        "{completed}/{total} ({percent:.0}%) - elapsed {}, ETA {}",
+        format_seconds(elapsed),
+        format_seconds(eta)
+    )
+}
+
 fn default_output(inputs: &[PathBuf]) -> PathBuf {
     if inputs.len() == 1 && inputs[0].is_dir() {
         let dir = &inputs[0];
@@ -189,14 +226,28 @@ fn run(cli: Cli) -> Result<()> {
         .output
         .clone()
         .unwrap_or_else(|| default_output(&cli.inputs));
-    render::validate_output_file(&output)?;
+    if cli.dry_run {
+        render::validate_output_file(&output)?;
+    } else {
+        render::validate_output_destination(&output)?;
+    }
 
     let paths = media::scan_inputs(&cli.inputs)?;
     if paths.is_empty() {
         bail!("no photos or clips found in the given inputs");
     }
     eprintln!("probing {} media files...", paths.len());
-    let items = media::probe_all(&paths, cli.jobs);
+    let started = std::time::Instant::now();
+    let mut last_update = std::time::Instant::now();
+    let items = media::probe_all_with_progress(&paths, cli.jobs, |completed, total| {
+        if completed == total || last_update.elapsed() >= std::time::Duration::from_millis(200) {
+            eprintln!(
+                "probing {}",
+                crate::progress_status(completed, total, started)
+            );
+            last_update = std::time::Instant::now();
+        }
+    });
     if items.is_empty() {
         bail!("no readable media (ffprobe failed on everything)");
     }
@@ -274,5 +325,14 @@ mod tests {
             default_output(&[input.clone(), input]),
             PathBuf::from("recap.mp4")
         );
+    }
+
+    #[test]
+    fn progress_status_contains_percentage_and_eta() {
+        let started = std::time::Instant::now() - std::time::Duration::from_secs(2);
+        let status = progress_status(1, 4, started);
+        assert!(status.contains("1/4 (25%)"));
+        assert!(status.contains("ETA"));
+        assert_eq!(format_seconds(65.0), "1m 05s");
     }
 }

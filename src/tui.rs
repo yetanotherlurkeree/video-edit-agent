@@ -40,6 +40,12 @@ struct MediaRow {
     included: bool,
 }
 
+#[derive(PartialEq, Clone, Copy)]
+enum BrowserMode {
+    Input,
+    Output,
+}
+
 struct BrowserEntry {
     path: PathBuf,
     label: String,
@@ -50,6 +56,7 @@ struct BrowserState {
     current_dir: PathBuf,
     entries: Vec<BrowserEntry>,
     selected: usize,
+    mode: BrowserMode,
 }
 
 struct ScanJob {
@@ -86,12 +93,13 @@ struct App {
 }
 
 impl BrowserState {
-    fn open(dir: PathBuf) -> Result<Self> {
+    fn open(dir: PathBuf, mode: BrowserMode) -> Result<Self> {
         let current_dir = std::fs::canonicalize(&dir).unwrap_or(dir);
         let mut state = BrowserState {
             current_dir,
             entries: Vec::new(),
             selected: 0,
+            mode,
         };
         state.reload()?;
         Ok(state)
@@ -124,7 +132,8 @@ impl BrowserState {
                     label: format!("{name}/"),
                     is_dir: true,
                 });
-            } else if file_type.is_file()
+            } else if self.mode == BrowserMode::Input
+                && file_type.is_file()
                 && let Some(kind) = media::kind_for_path(&path)
             {
                 files.push(BrowserEntry {
@@ -209,14 +218,40 @@ impl App {
         self.scan_job = Some(ScanJob { cancel, receiver });
         self.screen = Screen::Scanning;
         self.message = "scanning directories...".to_string();
+        let started = std::time::Instant::now();
         std::thread::spawn(move || {
             let result = (|| {
-                let paths = media::scan_inputs_cancellable(&inputs, &worker_cancel)?;
+                let scan_sender = sender.clone();
+                let mut last_scan_update = std::time::Instant::now();
+                let paths = media::scan_inputs_progress(&inputs, &worker_cancel, |progress| {
+                    if last_scan_update.elapsed() >= Duration::from_millis(100) {
+                        let _ = scan_sender.send(ScanMessage::Status(format!(
+                            "scanning: {} directories, {} files found - elapsed {} - {}",
+                            progress.directories,
+                            progress.files,
+                            crate::format_seconds(started.elapsed().as_secs_f64()),
+                            progress.current.display()
+                        )));
+                        last_scan_update = std::time::Instant::now();
+                    }
+                })?;
                 let _ = sender.send(ScanMessage::Status(format!(
                     "probing {} media files...",
                     paths.len()
                 )));
-                media::probe_all_cancellable(&paths, 4, &worker_cancel)
+                let probe_sender = sender.clone();
+                let mut last_probe_update = std::time::Instant::now();
+                media::probe_all_progress(&paths, 4, &worker_cancel, |completed, total| {
+                    if completed == total
+                        || last_probe_update.elapsed() >= Duration::from_millis(100)
+                    {
+                        let _ = probe_sender.send(ScanMessage::Status(format!(
+                            "probing {}",
+                            crate::progress_status(completed, total, started)
+                        )));
+                        last_probe_update = std::time::Instant::now();
+                    }
+                })
             })();
             let _ = sender.send(ScanMessage::Finished(result));
         });
@@ -321,7 +356,7 @@ impl App {
             })
             .filter(|path| path.is_dir())
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-        match BrowserState::open(start) {
+        match BrowserState::open(start, BrowserMode::Input) {
             Ok(browser) => {
                 self.browser = Some(browser);
                 self.screen = Screen::Browser;
@@ -331,9 +366,52 @@ impl App {
         }
     }
 
-    fn close_browser(&mut self) {
+    fn open_output_browser(&mut self) {
+        let configured = PathBuf::from(self.output_buffer.trim());
+        let start = if configured.is_dir() {
+            configured.clone()
+        } else {
+            configured
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or(Path::new("."))
+                .to_path_buf()
+        };
+        let start = if start.is_dir() {
+            start
+        } else {
+            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+        };
+        match BrowserState::open(start, BrowserMode::Output) {
+            Ok(browser) => {
+                self.browser = Some(browser);
+                self.screen = Screen::Browser;
+                self.message.clear();
+            }
+            Err(err) => self.message = format!("{err:#}"),
+        }
+    }
+
+    fn add_output_directory(&mut self, directory: PathBuf) {
+        let configured = PathBuf::from(self.output_buffer.trim());
+        let filename = configured
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| name.to_lowercase().ends_with(".mp4"))
+            .unwrap_or_else(|| "recap.mp4".to_string());
+        let output = directory.join(filename);
+        self.output_buffer = output.to_string_lossy().into_owned();
+        self.message = format!("output selected: {}", output.display());
         self.browser = None;
-        self.screen = Screen::Input;
+        self.screen = Screen::Options;
+    }
+
+    fn close_browser(&mut self) {
+        self.screen = match self.browser.as_ref().map(|browser| browser.mode) {
+            Some(BrowserMode::Output) => Screen::Options,
+            _ => Screen::Input,
+        };
+        self.browser = None;
     }
 
     fn browser_move(&mut self, down: bool) {
@@ -359,8 +437,9 @@ impl App {
         };
         let path = entry.path.clone();
         let is_dir = entry.is_dir;
+        let mode = browser.mode;
         if is_dir {
-            match BrowserState::open(path) {
+            match BrowserState::open(path, mode) {
                 Ok(next) => self.browser = Some(next),
                 Err(err) => self.message = format!("{err:#}"),
             }
@@ -372,7 +451,10 @@ impl App {
     fn browser_add_current(&mut self) {
         if let Some(browser) = &self.browser {
             let path = browser.current_dir.clone();
-            self.add_input_path(path);
+            match browser.mode {
+                BrowserMode::Input => self.add_input_path(path),
+                BrowserMode::Output => self.add_output_directory(path),
+            }
         }
     }
 
@@ -610,6 +692,11 @@ fn handle_options_screen(app: &mut App, key: KeyEvent) -> Option<Finished> {
             OptionRow::Duration => app.duration = (app.duration + 15.0).min(900.0),
             _ => {}
         },
+        KeyCode::F(2) => {
+            if app.option_row == OptionRow::Output {
+                app.open_output_browser();
+            }
+        }
         KeyCode::Enter => {
             if app.option_row == OptionRow::Render {
                 let inputs = app.included_inputs();
@@ -617,6 +704,12 @@ fn handle_options_screen(app: &mut App, key: KeyEvent) -> Option<Finished> {
                     app.message = "select at least one file".to_string();
                     return None;
                 }
+                let output = PathBuf::from(app.output_buffer.trim());
+                if let Err(err) = crate::render::validate_output_destination(&output) {
+                    app.message = format!("output check failed: {err:#}");
+                    return None;
+                }
+                app.message = format!("output writable: {}", output.display());
                 let music = match app.music_buffer.trim() {
                     "" => None,
                     path => Some(PathBuf::from(path)),
@@ -630,7 +723,7 @@ fn handle_options_screen(app: &mut App, key: KeyEvent) -> Option<Finished> {
                     music,
                     style: StyleConfig::names()[app.style_index].to_string(),
                     duration: app.duration,
-                    output: PathBuf::from(app.output_buffer.trim()),
+                    output,
                     title,
                 });
             }
@@ -666,14 +759,19 @@ fn draw(frame: &mut ratatui::Frame, app: &App) {
     }
     let hint = match app.screen {
         Screen::Input => "type paths or F2 = browse, Enter = scan, Esc = quit",
-        Screen::Browser => "up/down = move, Enter = open/add file, a = add folder, Esc = back",
+        Screen::Browser => match app.browser.as_ref().map(|browser| browser.mode) {
+            Some(BrowserMode::Output) => {
+                "up/down = move, Enter = open folder, a = use folder, Esc = back"
+            }
+            _ => "up/down = move, Enter = open/add file, a = add folder, Esc = back",
+        },
         Screen::Scanning => "Esc/s = stop scan, q = quit",
         Screen::Media => "up/down = move, space = include/exclude, a = all, Enter = next, q = quit",
         Screen::Music => {
             "type music path (empty = silent), b = detect beats, Enter = next, Esc = back"
         }
         Screen::Options => {
-            "up/down = row, left/right = adjust, type = edit text, Enter on Render = build, q = quit"
+            "up/down = row, F2 on Output = browse, Enter on Render = check + build, q = quit"
         }
     };
     let message = if app.message.is_empty() {
@@ -717,11 +815,15 @@ fn draw_browser(frame: &mut ratatui::Frame, app: &App, area: ratatui::layout::Re
             ListItem::new(entry.label.clone()).style(style)
         })
         .collect();
-    let list = List::new(items).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title(format!("Browse {}", browser.current_dir.display())),
-    );
+    let list = List::new(items).block(Block::default().borders(Borders::ALL).title(format!(
+        "Browse {} {}",
+        if browser.mode == BrowserMode::Output {
+            "output"
+        } else {
+            "input"
+        },
+        browser.current_dir.display()
+    )));
     let mut state = ratatui::widgets::ListState::default();
     state.select(Some(browser.selected));
     frame.render_stateful_widget(list, area, &mut state);
