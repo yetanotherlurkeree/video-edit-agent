@@ -37,6 +37,10 @@ struct Cli {
     #[arg(short, long, default_value = "montage")]
     style: String,
 
+    /// Use chronological order (only valid for the montage style)
+    #[arg(long)]
+    chronological: bool,
+
     /// Target duration in seconds (default: style default, clamped to 2-5 min)
     #[arg(short, long)]
     duration: Option<f64>,
@@ -99,6 +103,16 @@ fn default_jobs() -> usize {
         .map(|n| n.get())
         .unwrap_or(2)
         .min(4)
+}
+
+fn apply_chronological(style: &mut style::StyleConfig, enabled: bool) -> Result<()> {
+    if enabled {
+        if style.name != "montage" {
+            bail!("--chronological is only available for the montage style");
+        }
+        style.order = style::SegmentOrder::Chronological;
+    }
+    Ok(())
 }
 
 fn default_encoder_threads(jobs: usize) -> u32 {
@@ -315,6 +329,7 @@ fn run(cli: Cli) -> Result<()> {
         bail!("no inputs given (pass files/directories, or use --tui)");
     }
     let mut style_config = style::StyleConfig::load(&cli.style)?;
+    apply_chronological(&mut style_config, cli.chronological)?;
     if let Some(fps) = cli.analysis_fps {
         style_config.analysis_fps = fps;
     }
@@ -492,6 +507,22 @@ mod tests {
     fn utc_date_stamp_handles_known_dates() {
         assert_eq!(date_stamp_from_unix(0), "19700101");
         assert_eq!(date_stamp_from_unix(946_684_800), "20000101");
+    }
+
+    #[test]
+    fn chronological_option_is_limited_to_montage() {
+        let mut montage = style::StyleConfig::builtin("montage").unwrap();
+        apply_chronological(&mut montage, true).unwrap();
+        assert_eq!(montage.order, style::SegmentOrder::Chronological);
+
+        let mut chronicle = style::StyleConfig::builtin("chronicle").unwrap();
+        let error = apply_chronological(&mut chronicle, true).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "--chronological is only available for the montage style"
+        );
+        apply_chronological(&mut chronicle, false).unwrap();
+        assert_eq!(chronicle.order, style::SegmentOrder::Chronological);
     }
 
     #[test]

@@ -26,15 +26,28 @@ to stay usable on slow machines.
   miss a highlight outside the sample, so raise the limits or use `0` when
   exhaustive quality is more important than speed.
 - Full analysis computes per-frame **motion**, **sharpness** (Laplacian energy),
-  **exposure**, and per-window **audio energy**. Candidate windows are scored
-  from these signals; the best non-overlapping windows become the highlights.
+  **exposure**, a 64-bit perceptual hash, and per-window **audio energy**.
+  Candidate windows are scored from these signals; the best non-overlapping
+  windows become the highlights. Static windows and extreme-motion windows are
+  excluded, excessive motion is penalized, and windows with calmer cut edges
+  score better.
+- Similar photos and clip windows are filtered with the perceptual hash before
+  selection, including duplicates across photos and clips. The default maximum
+  Hamming distance is 6; set `SIMILARITY_THRESHOLD=0` to disable this filter.
+- Montage sequencing avoids clip–photo–clip by removing the middle photo and
+  targets 55% clips / 45% photos before other constraints are applied.
 - Photos are scored on sharpness and exposure, so blurry or black frames sink
   to the bottom.
 - **Beat detection**: onset-strength autocorrelation estimates BPM and phase
   of the soundtrack. Segment durations are quantized to whole beats and the
   music is seeked to the first beat, so every cut lands on the beat.
-- Styles control pacing and ordering: `montage` (fast, score-ordered),
-  `chronicle` (slower, chronological), `slideshow` (photo-forward).
+- Styles control pacing and ordering: `montage` (fast, score-ordered by
+  default), `chronicle` (slower, chronological), `slideshow` (photo-forward).
+  Montage can instead use `--chronological`, which sorts photos and clips
+  together by natural path order and then by clip in-point.
+- Reliable multi-person photo detection is **not implemented**. Motion,
+  sharpness, and perceptual hashes cannot count people, so they are not used as
+  a substitute; this preference requires a real face detector or vision model.
 
 ### Install
 
@@ -92,6 +105,9 @@ $ videorecap -m ~/music/summer.flac ~/media/photos ~/media/gopro/videos
 # target duration and style
 $ videorecap -s chronicle -d 240 -m ~/music/best-of.mp3 ~/media/trips
 
+# montage with one chronological sequence across both photos and clips
+$ videorecap --chronological -m ~/music/summer.flac ~/media/trips
+
 # inspect the detected beat grid of a song
 $ videorecap beats ~/music/summer.mp3
 
@@ -134,6 +150,8 @@ Start the interface with `videorecap --tui`.
 - On **Duration**, press **Enter** to toggle between fixed seconds and the total
   soundtrack length. Music-length mode scales long plans and extends a final
   photo/title or repeats the last clip window when more duration is needed.
+- On **Style**, press **Enter** to toggle chronological ordering for `montage`.
+  Changing to another style turns this option off.
 - Pressing **Enter** on **Render** first checks that the output is writable. An
   error stays visible in the TUI and prevents analysis and encoding from starting.
 - Press **Enter** on the input screen to scan in a background worker. While the
@@ -188,10 +206,10 @@ are not uploaded.** `AI_MAX_CANDIDATES` limits the candidate list per media type
 to control latency and token usage.
 
 For `montage` (score ordering), the returned order is used for selection and
-sequencing. For `chronicle` and `slideshow`, Mistral selects candidates but the
-style keeps chronological ordering. Missing API keys, network errors, invalid
-JSON, and unknown candidate IDs produce a warning and fall back to the local
-selection. The plan report shows whether AI was applied or the fallback was used.
+sequencing. For chronological `montage`, `chronicle`, and `slideshow`, Mistral
+selects candidates but the local planner keeps chronological ordering. Missing
+API keys, network errors, invalid JSON, and unknown candidate IDs produce a
+warning and fall back to the local selection. The plan report shows whether AI was applied or the fallback was used.
 
 Config keys: `AI_ENABLED`, `AI_PROVIDER=mistral`, `AI_MODEL`, `AI_API_KEY_ENV`,
 `AI_ENDPOINT`, `AI_TIMEOUT_SECS`, and `AI_MAX_CANDIDATES`. Use `AI_API_KEY_ENV`
@@ -222,7 +240,7 @@ specific keys: `PHOTO_BEATS`, `CLIP_BEATS` (segment lengths in beats),
 `MIN_DURATION`, `MAX_DURATION`, `DEFAULT_DURATION`, `PHOTO_RATIO`,
 `MAX_HIGHLIGHTS_PER_CLIP`, `WINDOW_SEC`, `WINDOW_STEP`, `ORDER`
 (`score|chronological`), `ANALYSIS_FPS`, `ANALYSIS_SCAN_LIMIT`,
-`ANALYSIS_CLIP_LIMIT`, `PROXY_WIDTH`, `PROXY_HEIGHT`, and
+`ANALYSIS_CLIP_LIMIT`, `SIMILARITY_THRESHOLD`, `PROXY_WIDTH`, `PROXY_HEIGHT`, and
 `SCALE_FLAGS` (`fast_bilinear`, `bilinear`, `bicubic`, or `lanczos`). `W` and `H`
 may be present for compatibility but must remain `1920` and `1080`.
 Pass a style with `-s name` (found in `./styles` or next to the binary) or

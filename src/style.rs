@@ -36,6 +36,7 @@ pub struct StyleConfig {
     pub analysis_fps: u32,
     pub analysis_scan_limit: usize,
     pub analysis_clip_limit: usize,
+    pub similarity_threshold: u32,
     pub proxy_width: u32,
     pub proxy_height: u32,
 }
@@ -67,6 +68,7 @@ impl StyleConfig {
             analysis_fps: 8,
             analysis_scan_limit: 512,
             analysis_clip_limit: 64,
+            similarity_threshold: 6,
             proxy_width: 128,
             proxy_height: 96,
         }
@@ -81,7 +83,7 @@ impl StyleConfig {
                 s.photo_beats = 2;
                 s.clip_beats = 4;
                 s.default_duration = 150.0;
-                s.photo_ratio = 0.55;
+                s.photo_ratio = 0.45;
                 s.zoom_max = 1.12;
                 s.order = SegmentOrder::Score;
             }
@@ -223,6 +225,7 @@ impl StyleConfig {
             "ANALYSIS_FPS" => num!(analysis_fps, u32),
             "ANALYSIS_SCAN_LIMIT" => num!(analysis_scan_limit, usize),
             "ANALYSIS_CLIP_LIMIT" => num!(analysis_clip_limit, usize),
+            "SIMILARITY_THRESHOLD" => num!(similarity_threshold, u32),
             "PROXY_WIDTH" => num!(proxy_width, u32),
             "PROXY_HEIGHT" => num!(proxy_height, u32),
             // Accepted for compatibility with the bash style files; unused here.
@@ -253,6 +256,17 @@ mod tests {
         style.set_key("SCALE_FLAGS", "bicubic").unwrap();
         assert_eq!(style.scale_flags, "bicubic");
         assert!(style.set_key("SCALE_FLAGS", "invalid").is_err());
+    }
+
+    #[test]
+    fn montage_prefers_clips_and_similarity_filter_is_configurable() {
+        let montage = StyleConfig::builtin("montage").unwrap();
+        assert_eq!(montage.photo_ratio, 0.45);
+        assert_eq!(montage.similarity_threshold, 6);
+
+        let mut style = StyleConfig::base("test");
+        style.set_key("SIMILARITY_THRESHOLD", "0").unwrap();
+        assert_eq!(style.similarity_threshold, 0);
     }
 
     #[test]

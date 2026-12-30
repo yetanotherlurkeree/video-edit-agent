@@ -138,6 +138,7 @@ struct App {
     music_selected: usize,
     music_duration: f64,
     duration_music: bool,
+    chronological: bool,
     beat_message: String,
     style_index: usize,
     duration: f64,
@@ -262,6 +263,7 @@ impl App {
             music_selected: 0,
             music_duration,
             duration_music: cli.duration_music,
+            chronological: cli.chronological,
             beat_message: String::new(),
             style_index,
             duration: cli.duration.unwrap_or_else(|| {
@@ -698,6 +700,14 @@ impl App {
         }
     }
 
+    fn toggle_chronological(&mut self) {
+        if self.style_index != 0 {
+            self.message = "chronological order is only available for montage".to_string();
+            return;
+        }
+        self.chronological = !self.chronological;
+    }
+
     fn close_browser(&mut self) {
         self.screen = match self.browser.as_ref().map(|browser| browser.mode) {
             Some(BrowserMode::Output) => Screen::Options,
@@ -964,6 +974,7 @@ struct Finished {
     style: String,
     duration: f64,
     duration_music: bool,
+    chronological: bool,
     output: PathBuf,
     title: Option<String>,
 }
@@ -978,6 +989,7 @@ impl Finished {
             style: self.style,
             duration: Some(self.duration),
             duration_music: self.duration_music,
+            chronological: self.chronological,
             title: self.title,
             tui: false,
             config: cli.config.clone(),
@@ -1157,6 +1169,7 @@ fn handle_options_screen(app: &mut App, key: KeyEvent) -> Option<Finished> {
         KeyCode::Left => match app.option_row {
             OptionRow::Style => {
                 app.style_index = app.style_index.checked_sub(1).unwrap_or(2);
+                app.chronological = false;
                 if !app.duration_music {
                     app.duration = StyleConfig::builtin(StyleConfig::names()[app.style_index])
                         .map(|s| s.default_duration)
@@ -1173,6 +1186,7 @@ fn handle_options_screen(app: &mut App, key: KeyEvent) -> Option<Finished> {
         KeyCode::Right => match app.option_row {
             OptionRow::Style => {
                 app.style_index = (app.style_index + 1) % 3;
+                app.chronological = false;
                 if !app.duration_music {
                     app.duration = StyleConfig::builtin(StyleConfig::names()[app.style_index])
                         .map(|s| s.default_duration)
@@ -1192,6 +1206,10 @@ fn handle_options_screen(app: &mut App, key: KeyEvent) -> Option<Finished> {
             }
         }
         KeyCode::Enter => {
+            if app.option_row == OptionRow::Style {
+                app.toggle_chronological();
+                return None;
+            }
             if app.option_row == OptionRow::Duration {
                 app.toggle_duration_music();
                 return None;
@@ -1230,6 +1248,7 @@ fn handle_options_screen(app: &mut App, key: KeyEvent) -> Option<Finished> {
                         app.duration
                     },
                     duration_music: app.duration_music,
+                    chronological: app.chronological,
                     output,
                     title,
                 });
@@ -1287,7 +1306,7 @@ fn draw(frame: &mut ratatui::Frame, app: &App) {
             "Enter = add/next, F2 = browse, F4 = beats, Delete = remove, Ctrl+Q = quit"
         }
         Screen::Options => {
-            "up/down = row, F2 on Output = browse, Enter on Render = check + build, q = quit"
+            "up/down = row, F2 Output = browse, Enter Style = chronological / Duration = music / Render = build, q = quit"
         }
     };
     let message = if app.message.is_empty() {
@@ -1583,7 +1602,15 @@ fn draw_options(frame: &mut ratatui::Frame, app: &App, area: ratatui::layout::Re
     let rows = [
         (
             OptionRow::Style,
-            format!("Style    : {}", StyleConfig::names()[app.style_index]),
+            format!(
+                "Style    : {}{}",
+                StyleConfig::names()[app.style_index],
+                if app.chronological && app.style_index == 0 {
+                    " (chronological)"
+                } else {
+                    ""
+                }
+            ),
         ),
         (
             OptionRow::Duration,
@@ -1752,6 +1779,7 @@ mod tests {
             style: "montage".to_string(),
             duration: None,
             duration_music: false,
+            chronological: false,
             title: None,
             config: None,
             tui: true,
@@ -1787,6 +1815,25 @@ mod tests {
             assert!(app.option_row == row);
             assert!(app.message != "__quit__");
         }
+    }
+
+    #[test]
+    fn chronological_toggle_is_limited_to_montage_and_resets_on_style_change() {
+        let mut app = App::new(&test_cli());
+        app.option_row = OptionRow::Style;
+        handle_options_screen(&mut app, KeyEvent::from(KeyCode::Enter));
+        assert!(app.chronological);
+
+        handle_options_screen(&mut app, KeyEvent::from(KeyCode::Right));
+        assert_eq!(app.style_index, 1);
+        assert!(!app.chronological);
+
+        app.toggle_chronological();
+        assert!(!app.chronological);
+        assert_eq!(
+            app.message,
+            "chronological order is only available for montage"
+        );
     }
 
     #[test]

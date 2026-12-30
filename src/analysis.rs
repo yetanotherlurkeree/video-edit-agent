@@ -25,6 +25,7 @@ pub struct FrameFeatures {
     pub motion: Vec<f64>,
     pub sharpness: Vec<f64>,
     pub luma: Vec<f64>,
+    pub hashes: Vec<u64>,
 }
 
 #[derive(Debug)]
@@ -43,6 +44,7 @@ pub struct PhotoAnalysis {
     pub normalized_sharpness: f64,
     pub luma: f64,
     pub score: f64,
+    pub hash: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -55,6 +57,7 @@ pub struct ScoredWindow {
     pub audio_energy: f64,
     pub sharpness: f64,
     pub luma: f64,
+    pub hash: u64,
 }
 
 pub fn compute_frame_features(proxy: &GrayProxy) -> FrameFeatures {
@@ -63,6 +66,7 @@ pub fn compute_frame_features(proxy: &GrayProxy) -> FrameFeatures {
         motion: vec![0.0; count],
         sharpness: vec![0.0; count],
         luma: vec![0.0; count],
+        hashes: Vec::with_capacity(count),
     };
     let w = proxy.width;
     let h = proxy.height;
@@ -73,11 +77,37 @@ pub fn compute_frame_features(proxy: &GrayProxy) -> FrameFeatures {
         let frame = proxy.frame(i);
         features.luma[i] = mean_luma(frame);
         features.sharpness[i] = laplacian_energy(frame, w, h);
+        features.hashes.push(frame_hash(proxy, i));
         if i > 0 {
             features.motion[i] = mean_abs_diff(proxy.frame(i - 1), frame);
         }
     }
     features
+}
+
+fn frame_hash(proxy: &GrayProxy, index: usize) -> u64 {
+    let frame = proxy.frame(index);
+    let width = proxy.width;
+    let height = proxy.height;
+    if width < 9 || height < 8 {
+        return 0;
+    }
+    let sample = |x: usize, y: usize| {
+        let px = x * (width - 1) / 8;
+        let py = y * (height - 1) / 7;
+        frame[py * width + px]
+    };
+    let mut hash = 0u64;
+    for y in 0..8 {
+        for x in 0..8 {
+            hash = (hash << 1) | u64::from(sample(x, y) < sample(x + 1, y));
+        }
+    }
+    hash
+}
+
+pub fn hashes_similar(a: u64, b: u64, threshold: u32) -> bool {
+    threshold > 0 && (a ^ b).count_ones() <= threshold
 }
 
 fn mean_luma(frame: &[u8]) -> f64 {
@@ -186,12 +216,14 @@ pub fn analyze_photo(item: &MediaItem, style: &StyleConfig) -> Result<PhotoAnaly
     let features = compute_frame_features(&proxy);
     let sharpness = features.sharpness.first().copied().unwrap_or(0.0);
     let luma = features.luma.first().copied().unwrap_or(0.0);
+    let hash = features.hashes.first().copied().unwrap_or(0);
     Ok(PhotoAnalysis {
         item: item.clone(),
         sharpness,
         normalized_sharpness: 0.0,
         luma,
         score: 0.0,
+        hash,
     })
 }
 
@@ -206,7 +238,9 @@ fn quick_clip_score(item: &MediaItem, style: &StyleConfig) -> Result<f64> {
     let motion_peak = features.motion.iter().copied().fold(0.0, f64::max);
     let sharpness = slice_average(&features.sharpness, 0, count);
     let luma = slice_average(&features.luma, 0, count);
-    Ok(motion + 0.6 * motion_peak + 0.4 * sharpness - exposure_penalty(luma))
+    Ok(motion + 0.6 * motion_peak + 0.4 * sharpness
+        - exposure_penalty(luma)
+        - motion_penalty(motion, motion_peak))
 }
 
 fn normalized(values: &[f64]) -> Vec<f64> {
@@ -259,6 +293,12 @@ fn slice_average(values: &[f64], from: usize, to: usize) -> f64 {
     values[lo..hi].iter().sum::<f64>() / (hi - lo) as f64
 }
 
+fn motion_penalty(average: f64, peak: f64) -> f64 {
+    let static_penalty = if average < 0.001 { 1.5 } else { 0.0 };
+    let hard_motion = ((average - 0.08).max(0.0) * 6.0 + (peak - 0.30).max(0.0) * 3.0).min(4.0);
+    static_penalty + hard_motion
+}
+
 pub fn score_clip_windows(analyses: &[ClipAnalysis], style: &StyleConfig) -> Vec<ScoredWindow> {
     let mut windows = Vec::new();
     for (clip_index, analysis) in analyses.iter().enumerate() {
@@ -299,8 +339,30 @@ pub fn score_clip_windows(analyses: &[ClipAnalysis], style: &StyleConfig) -> Vec
             let motion_avg = avg(&motion);
             let motion_peak = motion[f0..f1].iter().copied().fold(0.0, f64::max);
             let sharp_avg = avg(&sharp);
-            let score = 1.0 * motion_avg + 0.6 * motion_peak + 1.2 * audio_avg + 0.4 * sharp_avg
-                - exposure_penalty(luma_avg);
+            let raw_motion_avg = avg(&analysis.frames.motion);
+            let raw_motion_peak = analysis.frames.motion[f0..f1]
+                .iter()
+                .copied()
+                .fold(0.0, f64::max);
+            if raw_motion_avg < 0.0002 || raw_motion_peak > 0.65 {
+                start += style.window_step;
+                continue;
+            }
+            let edge_frames = ((f1 - f0) / 10).max(1);
+            let edge_motion = (slice_average(&analysis.frames.motion, f0, f0 + edge_frames)
+                + slice_average(&analysis.frames.motion, f1 - edge_frames, f1))
+                / 2.0;
+            let penalty = motion_penalty(raw_motion_avg, raw_motion_peak)
+                + (edge_motion - 0.06).max(0.0) * 2.0;
+            let hash = analysis
+                .frames
+                .hashes
+                .get((f0 + f1) / 2)
+                .copied()
+                .unwrap_or(0);
+            let score = 0.8 * motion_avg + 0.3 * motion_peak + 1.0 * audio_avg + 0.5 * sharp_avg
+                - exposure_penalty(luma_avg)
+                - penalty;
             windows.push(ScoredWindow {
                 clip_index,
                 start,
@@ -310,6 +372,7 @@ pub fn score_clip_windows(analyses: &[ClipAnalysis], style: &StyleConfig) -> Vec
                 audio_energy: audio_avg,
                 sharpness: sharp_avg,
                 luma: luma_avg,
+                hash,
             });
             start += style.window_step;
         }
@@ -321,6 +384,7 @@ pub fn select_highlight_windows(
     mut windows: Vec<ScoredWindow>,
     max_per_clip: usize,
     limit: usize,
+    similarity_threshold: u32,
 ) -> Vec<ScoredWindow> {
     windows.sort_by(|a, b| {
         b.score
@@ -341,6 +405,12 @@ pub fn select_highlight_windows(
             if (other.start - window.start).abs() < other.duration {
                 continue 'outer;
             }
+        }
+        if chosen
+            .iter()
+            .any(|other| hashes_similar(window.hash, other.hash, similarity_threshold))
+        {
+            continue;
         }
         *per_clip.entry(window.clip_index).or_insert(0) += 1;
         chosen.push(window);
@@ -474,4 +544,131 @@ where
 enum QuickResult {
     Clip(f64),
     Photo(PhotoAnalysis),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::media::MediaKind;
+    use std::path::PathBuf;
+
+    fn window(clip_index: usize, start: f64, hash: u64, score: f64) -> ScoredWindow {
+        ScoredWindow {
+            clip_index,
+            start,
+            duration: 2.0,
+            score,
+            motion: 0.02,
+            audio_energy: 0.0,
+            sharpness: 0.5,
+            luma: 0.5,
+            hash,
+        }
+    }
+
+    fn clip_with_motion(motion: Vec<f64>) -> ClipAnalysis {
+        let count = motion.len();
+        ClipAnalysis {
+            item: MediaItem {
+                path: PathBuf::from("clip.mp4"),
+                kind: MediaKind::Clip,
+                duration: count as f64,
+                width: 1920,
+                height: 1080,
+            },
+            frames: FrameFeatures {
+                motion,
+                sharpness: vec![0.2; count],
+                luma: vec![0.5; count],
+                hashes: vec![0; count],
+            },
+            fps: 1.0,
+            audio_rms: Vec::new(),
+            audio_window: 0.25,
+        }
+    }
+
+    #[test]
+    fn perceptual_hashes_distinguish_similar_and_different_images() {
+        let increasing: Vec<u8> = (0..72).map(|index| (index % 9) as u8 * 20).collect();
+        let proxy = GrayProxy {
+            width: 9,
+            height: 8,
+            fps: 1.0,
+            frames: increasing.clone(),
+        };
+        let hash = frame_hash(&proxy, 0);
+        assert_eq!(hash, u64::MAX);
+        assert_eq!(frame_hash(&proxy, 0), hash);
+        assert!(hashes_similar(hash, hash, 6));
+        assert!(!hashes_similar(hash, hash, 0));
+
+        let mut near = increasing;
+        near[7 * 9 + 8] = 0;
+        let near_proxy = GrayProxy {
+            frames: near,
+            ..proxy
+        };
+        let near_hash = frame_hash(&near_proxy, 0);
+        assert_eq!((hash ^ near_hash).count_ones(), 1);
+        assert!(hashes_similar(hash, near_hash, 1));
+        assert!(!hashes_similar(hash, near_hash, 0));
+
+        let decreasing: Vec<u8> = (0..72).map(|index| (8 - index % 9) as u8 * 20).collect();
+        let different_proxy = GrayProxy {
+            frames: decreasing,
+            ..near_proxy
+        };
+        assert!(!hashes_similar(hash, frame_hash(&different_proxy, 0), 6));
+    }
+
+    #[test]
+    fn motion_penalties_reject_static_and_excessive_movement() {
+        assert_eq!(motion_penalty(0.0, 0.0), 1.5);
+        assert_eq!(motion_penalty(0.01, 0.1), 0.0);
+        let hard = motion_penalty(0.2, 0.8);
+        assert!((hard - 2.22).abs() < 1e-9);
+    }
+
+    #[test]
+    fn window_scoring_skips_static_and_extreme_clips_and_prefers_calm_cuts() {
+        let mut style = StyleConfig::builtin("montage").unwrap();
+        style.window_sec = 2.0;
+        style.window_step = 2.0;
+        assert!(score_clip_windows(&[clip_with_motion(vec![0.0; 4])], &style).is_empty());
+        assert!(score_clip_windows(&[clip_with_motion(vec![1.0; 4])], &style).is_empty());
+
+        let windows = score_clip_windows(
+            &[clip_with_motion(vec![0.0, 0.01, 0.01, 0.01, 0.01, 0.5])],
+            &style,
+        );
+        assert_eq!(windows.len(), 3);
+        let best = windows
+            .iter()
+            .max_by(|a, b| a.score.partial_cmp(&b.score).unwrap())
+            .unwrap();
+        assert_eq!(best.start, 2.0);
+        assert!(
+            windows
+                .iter()
+                .find(|window| window.start == 4.0)
+                .unwrap()
+                .score
+                < best.score
+        );
+    }
+
+    #[test]
+    fn similar_windows_are_not_both_selected_unless_filtering_is_disabled() {
+        let windows = vec![
+            window(0, 0.0, 0b1010, 3.0),
+            window(1, 0.0, 0b1011, 2.0),
+            window(2, 0.0, u64::MAX, 1.0),
+        ];
+        let selected = select_highlight_windows(windows.clone(), 1, 10, 1);
+        assert_eq!(selected.len(), 2);
+        assert_eq!(selected[0].clip_index, 0);
+        assert_eq!(selected[1].clip_index, 2);
+        assert_eq!(select_highlight_windows(windows, 1, 10, 0).len(), 3);
+    }
 }
