@@ -6,7 +6,7 @@ use crate::analysis::{
 use crate::beats::BeatGrid;
 use crate::media::{MediaItem, natural_cmp};
 use crate::style::{SegmentOrder, StyleConfig};
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use std::collections::HashSet;
 use std::path::PathBuf;
 
@@ -41,7 +41,7 @@ pub struct PlannedSegment {
 pub struct EditPlan {
     pub segments: Vec<PlannedSegment>,
     pub total_duration: f64,
-    pub music: Option<PathBuf>,
+    pub music: Vec<PathBuf>,
     pub beat_grid: Option<BeatGrid>,
     pub style: StyleConfig,
     pub title: Option<String>,
@@ -53,9 +53,10 @@ pub struct PlanRequest {
     pub items: Vec<MediaItem>,
     pub ai: AiConfig,
     pub style: StyleConfig,
-    pub music: Option<PathBuf>,
+    pub music: Vec<PathBuf>,
     pub beat_grid: Option<BeatGrid>,
     pub target_duration: Option<f64>,
+    pub duration_music: bool,
     pub title: Option<String>,
     pub jobs: usize,
     pub beat_snap: bool,
@@ -164,11 +165,18 @@ pub fn build_plan(request: PlanRequest) -> Result<EditPlan> {
         None => (style.photo_sec, style.clip_sec),
     };
 
-    let target = match request.target_duration {
-        Some(t) => t.clamp(30.0, 900.0),
-        None => style
-            .default_duration
-            .clamp(style.min_duration, style.max_duration),
+    let target = if request.duration_music {
+        request
+            .target_duration
+            .context("music duration requires a soundtrack")?
+            .max(0.1)
+    } else {
+        match request.target_duration {
+            Some(t) => t.clamp(30.0, 900.0),
+            None => style
+                .default_duration
+                .clamp(style.min_duration, style.max_duration),
+        }
     };
 
     let title_d = if request.title.is_some() {
@@ -321,6 +329,9 @@ pub fn build_plan(request: PlanRequest) -> Result<EditPlan> {
     if segments.is_empty() {
         bail!("plan is empty after fitting segments to source durations");
     }
+    if request.duration_music {
+        fit_segments_to_target(&mut segments, target, &mut warnings);
+    }
     let total_duration = segments.iter().map(|s| s.duration).sum();
     let ai_status = if !request.ai.enabled {
         "disabled".to_string()
@@ -339,6 +350,46 @@ pub fn build_plan(request: PlanRequest) -> Result<EditPlan> {
         title: request.title,
         warnings,
     })
+}
+
+fn fit_segments_to_target(
+    segments: &mut Vec<PlannedSegment>,
+    target: f64,
+    warnings: &mut Vec<String>,
+) {
+    let total: f64 = segments.iter().map(|segment| segment.duration).sum();
+    if total > target {
+        while segments.len() > 1 && segments.len() as f64 * 0.1 > target {
+            segments.pop();
+        }
+        let total: f64 = segments.iter().map(|segment| segment.duration).sum();
+        let scale = target / total;
+        for segment in segments.iter_mut() {
+            segment.duration *= scale;
+        }
+        warnings.push("segment durations scaled to match the soundtrack length".to_string());
+    } else if total < target {
+        let remaining = target - total;
+        if segments
+            .last()
+            .map(|segment| segment.kind != PlannedKind::Clip)
+            .unwrap_or(false)
+        {
+            segments.last_mut().unwrap().duration += remaining;
+        } else {
+            let template = segments.last().unwrap().clone();
+            let mut remaining = remaining;
+            while remaining > 1e-6 {
+                let duration = remaining.min(template.duration);
+                segments.push(PlannedSegment {
+                    duration,
+                    ..template.clone()
+                });
+                remaining -= duration;
+            }
+            warnings.push("last clip window repeated to match the soundtrack length".to_string());
+        }
+    }
 }
 
 fn choose_items(
@@ -449,8 +500,10 @@ pub fn print_plan(plan: &EditPlan) {
             g.bpm, g.period, g.offset, g.confidence
         );
     }
-    if let Some(m) = &plan.music {
-        println!("Music     : {}", m.display());
+    if !plan.music.is_empty() {
+        for (index, music) in plan.music.iter().enumerate() {
+            println!("Music {}   : {}", index + 1, music.display());
+        }
     }
     if let Some(t) = &plan.title {
         println!("Title     : {t}");
@@ -473,5 +526,49 @@ pub fn print_plan(plan: &EditPlan) {
     }
     for warning in &plan.warnings {
         eprintln!("WARN: {warning}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn segment(kind: PlannedKind, duration: f64) -> PlannedSegment {
+        PlannedSegment {
+            kind,
+            source: None,
+            in_point: 0.0,
+            duration,
+            score: 0.0,
+            zoom_in: true,
+        }
+    }
+
+    #[test]
+    fn music_target_scales_long_plans() {
+        let mut segments = vec![
+            segment(PlannedKind::Photo, 2.0),
+            segment(PlannedKind::Clip, 4.0),
+        ];
+        fit_segments_to_target(&mut segments, 3.0, &mut Vec::new());
+        assert_eq!(segments[0].duration, 1.0);
+        assert_eq!(segments[1].duration, 2.0);
+    }
+
+    #[test]
+    fn music_target_extends_a_photo() {
+        let mut segments = vec![segment(PlannedKind::Photo, 2.0)];
+        fit_segments_to_target(&mut segments, 5.0, &mut Vec::new());
+        assert_eq!(segments[0].duration, 5.0);
+    }
+
+    #[test]
+    fn music_target_repeats_the_last_clip_window() {
+        let mut segments = vec![segment(PlannedKind::Clip, 2.0)];
+        fit_segments_to_target(&mut segments, 5.0, &mut Vec::new());
+        assert_eq!(segments.len(), 3);
+        let total: f64 = segments.iter().map(|segment| segment.duration).sum();
+        assert!((total - 5.0).abs() < 1e-6);
+        assert_eq!(segments.last().unwrap().duration, 1.0);
     }
 }

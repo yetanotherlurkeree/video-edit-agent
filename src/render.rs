@@ -461,45 +461,73 @@ fn render_title_segment(
     run_ffmpeg(&args)
 }
 
+fn music_input_args(plan: &EditPlan, playlist: &Path) -> Result<Vec<String>> {
+    let offset = plan.beat_grid.as_ref().map(|g| g.offset).unwrap_or(0.0);
+    if plan.music.len() == 1 {
+        return Ok(vec![
+            "-stream_loop".into(),
+            "-1".into(),
+            "-ss".into(),
+            format!("{offset:.3}"),
+            "-i".into(),
+            plan.music[0].to_string_lossy().into_owned(),
+        ]);
+    }
+    let mut content = "ffconcat version 1.0\n".to_string();
+    for path in &plan.music {
+        let absolute = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+        let escaped = absolute
+            .to_string_lossy()
+            .replace('\\', "\\\\")
+            .replace('\'', "'\\''");
+        content.push_str(&format!("file '{escaped}'\n"));
+    }
+    std::fs::write(playlist, content)
+        .with_context(|| format!("writing soundtrack playlist {}", playlist.display()))?;
+    Ok(vec![
+        "-stream_loop".into(),
+        "-1".into(),
+        "-ss".into(),
+        format!("{offset:.3}"),
+        "-f".into(),
+        "concat".into(),
+        "-safe".into(),
+        "0".into(),
+        "-i".into(),
+        playlist.to_string_lossy().into_owned(),
+    ])
+}
+
 fn prepare_audio(plan: &EditPlan, total: f64, out: &Path) -> Result<()> {
     let mut args = base_args();
-    match &plan.music {
-        Some(music) => {
-            let offset = plan.beat_grid.as_ref().map(|g| g.offset).unwrap_or(0.0);
-            let fade_out = (total - 2.5).max(0.0);
-            args.extend([
-                "-stream_loop".into(),
-                "-1".into(),
-                "-ss".into(),
-                format!("{offset:.3}"),
-                "-i".into(),
-                music.to_string_lossy().into_owned(),
-                "-t".into(),
-                format!("{total:.3}"),
-                "-af".into(),
-                format!(
-                    "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,volume=0.9,afade=t=in:d=1.5,afade=t=out:st={fade_out:.2}:d=2.5"
-                ),
-                "-c:a".into(),
-                "aac".into(),
-                "-b:a".into(),
-                "192k".into(),
-            ]);
-        }
-        None => {
-            args.extend([
-                "-f".into(),
-                "lavfi".into(),
-                "-i".into(),
-                "anullsrc=r=48000:cl=stereo".into(),
-                "-t".into(),
-                format!("{total:.3}"),
-                "-c:a".into(),
-                "aac".into(),
-                "-b:a".into(),
-                "128k".into(),
-            ]);
-        }
+    if !plan.music.is_empty() {
+        let fade_out = (total - 2.5).max(0.0);
+        args.extend(music_input_args(plan, &out.with_extension("ffconcat"))?);
+        args.extend([
+            "-t".into(),
+            format!("{total:.3}"),
+            "-af".into(),
+            format!(
+                "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,volume=0.9,afade=t=in:d=1.5,afade=t=out:st={fade_out:.2}:d=2.5"
+            ),
+            "-c:a".into(),
+            "aac".into(),
+            "-b:a".into(),
+            "192k".into(),
+        ]);
+    } else {
+        args.extend([
+            "-f".into(),
+            "lavfi".into(),
+            "-i".into(),
+            "anullsrc=r=48000:cl=stereo".into(),
+            "-t".into(),
+            format!("{total:.3}"),
+            "-c:a".into(),
+            "aac".into(),
+            "-b:a".into(),
+            "128k".into(),
+        ]);
     }
     args.push(out.to_string_lossy().into_owned());
     run_ffmpeg(&args)
@@ -519,47 +547,36 @@ fn finish_reencode(plan: &EditPlan, list: &Path, out: &Path, total: f64) -> Resu
         list.to_string_lossy().into_owned(),
     ]);
     let filter;
-    match &plan.music {
-        Some(music) => {
-            let offset = plan.beat_grid.as_ref().map(|g| g.offset).unwrap_or(0.0);
-            args.extend([
-                "-stream_loop".into(),
-                "-1".into(),
-                "-ss".into(),
-                format!("{offset:.3}"),
-                "-i".into(),
-                music.to_string_lossy().into_owned(),
-            ]);
-            filter = format!(
-                "[0:v]fade=t=in:d=0.5,fade=t=out:st={fade_out:.2}:d=1.0,format=yuv420p[v];[1:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,volume=0.9,afade=t=in:d=1.5,afade=t=out:st={audio_fade_out:.2}:d=2.5[a]"
-            );
-            args.extend([
-                "-filter_complex".into(),
-                filter,
-                "-map".into(),
-                "[v]".into(),
-                "-map".into(),
-                "[a]".into(),
-            ]);
-        }
-        None => {
-            args.extend([
-                "-f".into(),
-                "lavfi".into(),
-                "-i".into(),
-                "anullsrc=r=48000:cl=stereo".into(),
-            ]);
-            filter =
-                format!("[0:v]fade=t=in:d=0.5,fade=t=out:st={fade_out:.2}:d=1.0,format=yuv420p[v]");
-            args.extend([
-                "-filter_complex".into(),
-                filter,
-                "-map".into(),
-                "[v]".into(),
-                "-map".into(),
-                "1:a".into(),
-            ]);
-        }
+    if !plan.music.is_empty() {
+        args.extend(music_input_args(plan, &list.with_extension("ffconcat"))?);
+        filter = format!(
+            "[0:v]fade=t=in:d=0.5,fade=t=out:st={fade_out:.2}:d=1.0,format=yuv420p[v];[1:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,volume=0.9,afade=t=in:d=1.5,afade=t=out:st={audio_fade_out:.2}:d=2.5[a]"
+        );
+        args.extend([
+            "-filter_complex".into(),
+            filter,
+            "-map".into(),
+            "[v]".into(),
+            "-map".into(),
+            "[a]".into(),
+        ]);
+    } else {
+        args.extend([
+            "-f".into(),
+            "lavfi".into(),
+            "-i".into(),
+            "anullsrc=r=48000:cl=stereo".into(),
+        ]);
+        filter =
+            format!("[0:v]fade=t=in:d=0.5,fade=t=out:st={fade_out:.2}:d=1.0,format=yuv420p[v]");
+        args.extend([
+            "-filter_complex".into(),
+            filter,
+            "-map".into(),
+            "[v]".into(),
+            "-map".into(),
+            "1:a".into(),
+        ]);
     }
     args.extend([
         "-t".into(),

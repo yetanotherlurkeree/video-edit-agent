@@ -46,6 +46,7 @@ struct MediaRow {
 enum BrowserMode {
     Input,
     Output,
+    Music,
 }
 
 struct BrowserEntry {
@@ -124,10 +125,16 @@ struct App {
     preview_status: String,
     preview_request_id: u64,
     music_buffer: String,
+    music_paths: Vec<PathBuf>,
+    music_selected: usize,
+    music_duration: f64,
+    duration_music: bool,
     beat_message: String,
     style_index: usize,
     duration: f64,
     output_buffer: String,
+    output_auto: bool,
+    default_title: String,
     title_buffer: String,
     option_row: OptionRow,
     message: String,
@@ -173,15 +180,19 @@ impl BrowserState {
                     label: format!("{name}/"),
                     is_dir: true,
                 });
-            } else if self.mode == BrowserMode::Input
-                && file_type.is_file()
-                && let Some(kind) = media::kind_for_path(&path)
-            {
-                files.push(BrowserEntry {
-                    path,
-                    label: format!("[{}] {name}", kind.label()),
-                    is_dir: false,
-                });
+            } else if file_type.is_file() {
+                let label = match self.mode {
+                    BrowserMode::Input => media::kind_for_path(&path).map(|kind| kind.label()),
+                    BrowserMode::Music => media::is_audio_file(&path).then_some("music"),
+                    BrowserMode::Output => None,
+                };
+                if let Some(label) = label {
+                    files.push(BrowserEntry {
+                        path,
+                        label: format!("[{label}] {name}"),
+                        is_dir: false,
+                    });
+                }
             }
         }
         directories.sort_by(|a, b| media::natural_cmp(&a.label, &b.label));
@@ -206,6 +217,21 @@ impl App {
             .iter()
             .position(|n| *n == cli.style)
             .unwrap_or(0);
+        let default_title = crate::default_title(&cli.inputs, cli.title.as_deref());
+        let output_buffer = cli
+            .output
+            .as_ref()
+            .map(|o| o.to_string_lossy().into_owned())
+            .unwrap_or_else(|| {
+                crate::versioned_output_path(Path::new("."), &default_title, &cli.style)
+                    .to_string_lossy()
+                    .into_owned()
+            });
+        let music_duration = if cli.music.is_empty() {
+            0.0
+        } else {
+            media::music_duration(&cli.music).unwrap_or(0.0)
+        };
         App {
             screen: Screen::Input,
             input_buffer: if inputs.is_empty() {
@@ -222,11 +248,11 @@ impl App {
             preview: None,
             preview_status: "select media for a preview".to_string(),
             preview_request_id: 0,
-            music_buffer: cli
-                .music
-                .as_ref()
-                .map(|m| m.to_string_lossy().into_owned())
-                .unwrap_or_default(),
+            music_buffer: String::new(),
+            music_paths: cli.music.clone(),
+            music_selected: 0,
+            music_duration,
+            duration_music: cli.duration_music,
             beat_message: String::new(),
             style_index,
             duration: cli.duration.unwrap_or_else(|| {
@@ -234,11 +260,9 @@ impl App {
                     .map(|s| s.default_duration)
                     .unwrap_or(150.0)
             }),
-            output_buffer: cli
-                .output
-                .as_ref()
-                .map(|o| o.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "recap.mp4".to_string()),
+            output_buffer,
+            output_auto: cli.output.is_none(),
+            default_title,
             title_buffer: cli.title.clone().unwrap_or_default(),
             option_row: OptionRow::Style,
             message: String::new(),
@@ -441,15 +465,14 @@ impl App {
     }
 
     fn detect_beats(&mut self) {
-        let path = self.music_buffer.trim();
-        if path.is_empty() {
+        let Some(path) = self.music_paths.first() else {
             self.beat_message = "no music selected (silent recap)".to_string();
             return;
-        }
-        match crate::beats::detect_beats_in_file(std::path::Path::new(path)) {
+        };
+        match crate::beats::detect_beats_in_file(path) {
             Ok(Some(g)) => {
                 self.beat_message = format!(
-                    "{:.1} BPM, period {:.3}s, offset {:.3}s, confidence {:.2}",
+                    "first track: {:.1} BPM, period {:.3}s, offset {:.3}s, confidence {:.2}",
                     g.bpm, g.period, g.offset, g.confidence
                 );
             }
@@ -520,22 +543,144 @@ impl App {
     }
 
     fn add_output_directory(&mut self, directory: PathBuf) {
-        let configured = PathBuf::from(self.output_buffer.trim());
-        let filename = configured
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .filter(|name| name.to_lowercase().ends_with(".mp4"))
-            .unwrap_or_else(|| "recap.mp4".to_string());
-        let output = directory.join(filename);
+        let output = if self.output_auto {
+            crate::versioned_output_path(
+                &directory,
+                &self.automatic_title(),
+                StyleConfig::names()[self.style_index],
+            )
+        } else {
+            let configured = PathBuf::from(self.output_buffer.trim());
+            let filename = configured
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .filter(|name| name.to_lowercase().ends_with(".mp4"))
+                .unwrap_or_else(|| "recap.mp4".to_string());
+            directory.join(filename)
+        };
         self.output_buffer = output.to_string_lossy().into_owned();
         self.message = format!("output selected: {}", output.display());
         self.browser = None;
         self.screen = Screen::Options;
     }
 
+    fn automatic_title(&self) -> String {
+        if self.title_buffer.trim().is_empty() {
+            self.default_title.clone()
+        } else {
+            self.title_buffer.trim().to_string()
+        }
+    }
+
+    fn refresh_auto_output(&mut self) {
+        if !self.output_auto {
+            return;
+        }
+        let parent = PathBuf::from(self.output_buffer.trim())
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+            .to_path_buf();
+        self.output_buffer = crate::versioned_output_path(
+            &parent,
+            &self.automatic_title(),
+            StyleConfig::names()[self.style_index],
+        )
+        .to_string_lossy()
+        .into_owned();
+    }
+
+    fn open_music_browser(&mut self) {
+        let start = self
+            .music_paths
+            .first()
+            .and_then(|path| path.parent())
+            .filter(|parent| parent.is_dir())
+            .map(|parent| parent.to_path_buf())
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        match BrowserState::open(start, BrowserMode::Music) {
+            Ok(browser) => {
+                self.browser = Some(browser);
+                self.screen = Screen::Browser;
+                self.message.clear();
+            }
+            Err(err) => self.message = format!("{err:#}"),
+        }
+    }
+
+    fn add_music_path(&mut self, path: PathBuf) {
+        if !path.is_file() || !media::is_audio_file(&path) {
+            self.message = format!("not a supported audio file: {}", path.display());
+            return;
+        }
+        if let Err(err) = media::audio_duration(&path) {
+            self.message = format!("cannot read audio {}: {err:#}", path.display());
+            return;
+        }
+        if !self.music_paths.contains(&path) {
+            self.music_paths.push(path.clone());
+        }
+        self.refresh_music_duration();
+        self.message = format!("added music: {}", path.display());
+        self.browser = None;
+        self.screen = Screen::Music;
+    }
+
+    fn add_typed_music(&mut self) {
+        match parse_input_paths(&self.music_buffer) {
+            Ok(paths) if paths.is_empty() => self.screen = Screen::Options,
+            Ok(paths) => {
+                self.music_buffer.clear();
+                for path in paths {
+                    self.add_music_path(path);
+                }
+            }
+            Err(err) => self.message = format!("{err:#}"),
+        }
+    }
+
+    fn refresh_music_duration(&mut self) {
+        if self.music_paths.is_empty() {
+            self.music_duration = 0.0;
+            self.duration_music = false;
+            return;
+        }
+        match media::music_duration(&self.music_paths) {
+            Ok(duration) => {
+                self.music_duration = duration;
+                if self.duration_music {
+                    self.duration = duration;
+                }
+            }
+            Err(err) => self.message = format!("music duration failed: {err:#}"),
+        }
+    }
+
+    fn remove_music_selected(&mut self) {
+        if self.music_paths.is_empty() {
+            return;
+        }
+        self.music_paths
+            .remove(self.music_selected.min(self.music_paths.len() - 1));
+        self.music_selected = self.music_selected.saturating_sub(1);
+        self.refresh_music_duration();
+    }
+
+    fn toggle_duration_music(&mut self) {
+        if self.duration_music {
+            self.duration_music = false;
+        } else if self.music_duration > 0.0 {
+            self.duration_music = true;
+            self.duration = self.music_duration;
+        } else {
+            self.message = "add music before using music length".to_string();
+        }
+    }
+
     fn close_browser(&mut self) {
         self.screen = match self.browser.as_ref().map(|browser| browser.mode) {
             Some(BrowserMode::Output) => Screen::Options,
+            Some(BrowserMode::Music) => Screen::Music,
             _ => Screen::Input,
         };
         self.browser = None;
@@ -571,7 +716,11 @@ impl App {
                 Err(err) => self.message = format!("{err:#}"),
             }
         } else {
-            self.add_input_path(path);
+            match mode {
+                BrowserMode::Input => self.add_input_path(path),
+                BrowserMode::Music => self.add_music_path(path),
+                BrowserMode::Output => {}
+            }
         }
     }
 
@@ -581,6 +730,7 @@ impl App {
             match browser.mode {
                 BrowserMode::Input => self.add_input_path(path),
                 BrowserMode::Output => self.add_output_directory(path),
+                BrowserMode::Music => {}
             }
         }
     }
@@ -721,9 +871,10 @@ fn app_loop(terminal: &mut ratatui::DefaultTerminal, cli: &Cli) -> Result<Option
 
 struct Finished {
     inputs: Vec<PathBuf>,
-    music: Option<PathBuf>,
+    music: Vec<PathBuf>,
     style: String,
     duration: f64,
+    duration_music: bool,
     output: PathBuf,
     title: Option<String>,
 }
@@ -737,6 +888,7 @@ impl Finished {
             output: Some(self.output),
             style: self.style,
             duration: Some(self.duration),
+            duration_music: self.duration_music,
             title: self.title,
             tui: false,
             config: cli.config.clone(),
@@ -843,8 +995,18 @@ fn handle_music_screen(app: &mut App, key: KeyEvent) -> bool {
     match key.code {
         KeyCode::Char('q') => return true,
         KeyCode::Esc => app.screen = Screen::Media,
-        KeyCode::Enter => app.screen = Screen::Options,
-        KeyCode::Char('b') => app.detect_beats(),
+        KeyCode::Enter => app.add_typed_music(),
+        KeyCode::F(2) => app.open_music_browser(),
+        KeyCode::F(4) => app.detect_beats(),
+        KeyCode::Delete => app.remove_music_selected(),
+        KeyCode::Up => {
+            app.music_selected = app.music_selected.saturating_sub(1);
+        }
+        KeyCode::Down => {
+            if !app.music_paths.is_empty() {
+                app.music_selected = (app.music_selected + 1).min(app.music_paths.len() - 1);
+            }
+        }
         _ => {
             handle_text_key(key, &mut app.music_buffer);
         }
@@ -854,12 +1016,14 @@ fn handle_music_screen(app: &mut App, key: KeyEvent) -> bool {
 
 fn handle_options_screen(app: &mut App, key: KeyEvent) -> Option<Finished> {
     match key.code {
-        KeyCode::Char('q') => {
+        KeyCode::Char('q')
+            if app.option_row != OptionRow::Title && app.option_row != OptionRow::Output =>
+        {
             app.message = "__quit__".to_string();
             return None;
         }
         KeyCode::Esc => app.screen = Screen::Music,
-        KeyCode::Up | KeyCode::Char('k') => {
+        KeyCode::Up => {
             app.option_row = match app.option_row {
                 OptionRow::Style => OptionRow::Render,
                 OptionRow::Duration => OptionRow::Style,
@@ -868,7 +1032,7 @@ fn handle_options_screen(app: &mut App, key: KeyEvent) -> Option<Finished> {
                 OptionRow::Render => OptionRow::Title,
             };
         }
-        KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
+        KeyCode::Down | KeyCode::Tab => {
             app.option_row = match app.option_row {
                 OptionRow::Style => OptionRow::Duration,
                 OptionRow::Duration => OptionRow::Output,
@@ -877,24 +1041,36 @@ fn handle_options_screen(app: &mut App, key: KeyEvent) -> Option<Finished> {
                 OptionRow::Render => OptionRow::Style,
             };
         }
-        KeyCode::Left | KeyCode::Char('h') => match app.option_row {
+        KeyCode::Left => match app.option_row {
             OptionRow::Style => {
                 app.style_index = app.style_index.checked_sub(1).unwrap_or(2);
-                app.duration = StyleConfig::builtin(StyleConfig::names()[app.style_index])
-                    .map(|s| s.default_duration)
-                    .unwrap_or(app.duration);
+                if !app.duration_music {
+                    app.duration = StyleConfig::builtin(StyleConfig::names()[app.style_index])
+                        .map(|s| s.default_duration)
+                        .unwrap_or(app.duration);
+                }
+                app.refresh_auto_output();
             }
-            OptionRow::Duration => app.duration = (app.duration - 15.0).max(30.0),
+            OptionRow::Duration => {
+                app.duration_music = false;
+                app.duration = (app.duration - 15.0).max(30.0);
+            }
             _ => {}
         },
-        KeyCode::Right | KeyCode::Char('l') => match app.option_row {
+        KeyCode::Right => match app.option_row {
             OptionRow::Style => {
                 app.style_index = (app.style_index + 1) % 3;
-                app.duration = StyleConfig::builtin(StyleConfig::names()[app.style_index])
-                    .map(|s| s.default_duration)
-                    .unwrap_or(app.duration);
+                if !app.duration_music {
+                    app.duration = StyleConfig::builtin(StyleConfig::names()[app.style_index])
+                        .map(|s| s.default_duration)
+                        .unwrap_or(app.duration);
+                }
+                app.refresh_auto_output();
             }
-            OptionRow::Duration => app.duration = (app.duration + 15.0).min(900.0),
+            OptionRow::Duration => {
+                app.duration_music = false;
+                app.duration = (app.duration + 15.0).min(900.0);
+            }
             _ => {}
         },
         KeyCode::F(2) => {
@@ -903,7 +1079,14 @@ fn handle_options_screen(app: &mut App, key: KeyEvent) -> Option<Finished> {
             }
         }
         KeyCode::Enter => {
+            if app.option_row == OptionRow::Duration {
+                app.toggle_duration_music();
+                return None;
+            }
             if app.option_row == OptionRow::Render {
+                if app.output_auto {
+                    app.refresh_auto_output();
+                }
                 let inputs = app.included_inputs();
                 if inputs.is_empty() {
                     app.message = "select at least one file".to_string();
@@ -914,11 +1097,12 @@ fn handle_options_screen(app: &mut App, key: KeyEvent) -> Option<Finished> {
                     app.message = format!("output check failed: {err:#}");
                     return None;
                 }
+                if app.duration_music && app.music_duration <= 0.0 {
+                    app.message = "music length requires at least one readable track".to_string();
+                    return None;
+                }
                 app.message = format!("output writable: {}", output.display());
-                let music = match app.music_buffer.trim() {
-                    "" => None,
-                    path => Some(PathBuf::from(path)),
-                };
+                let music = app.music_paths.clone();
                 let title = match app.title_buffer.trim() {
                     "" => None,
                     title => Some(title.to_string()),
@@ -927,21 +1111,32 @@ fn handle_options_screen(app: &mut App, key: KeyEvent) -> Option<Finished> {
                     inputs,
                     music,
                     style: StyleConfig::names()[app.style_index].to_string(),
-                    duration: app.duration,
+                    duration: if app.duration_music {
+                        app.music_duration
+                    } else {
+                        app.duration
+                    },
+                    duration_music: app.duration_music,
                     output,
                     title,
                 });
             }
         }
-        KeyCode::Char('r') => {
+        KeyCode::Char('r')
+            if app.option_row != OptionRow::Title && app.option_row != OptionRow::Output =>
+        {
             app.option_row = OptionRow::Render;
         }
         _ => match app.option_row {
             OptionRow::Output => {
-                handle_text_key(key, &mut app.output_buffer);
+                if handle_text_key(key, &mut app.output_buffer) {
+                    app.output_auto = false;
+                }
             }
             OptionRow::Title => {
-                handle_text_key(key, &mut app.title_buffer);
+                if handle_text_key(key, &mut app.title_buffer) && app.output_auto {
+                    app.refresh_auto_output();
+                }
             }
             _ => {}
         },
@@ -968,15 +1163,14 @@ fn draw(frame: &mut ratatui::Frame, app: &App) {
             Some(BrowserMode::Output) => {
                 "up/down = move, Enter = open folder, a = use folder, Esc = back"
             }
+            Some(BrowserMode::Music) => "up/down = move, Enter = open folder/add music, Esc = back",
             _ => "up/down = move, Enter = open/add file, a = add folder, Esc = back",
         },
         Screen::Scanning => "Esc/s = stop scan, q = quit",
         Screen::Media => {
             "up/down = move + preview, space = include/exclude, a = all, Enter = next, q = quit"
         }
-        Screen::Music => {
-            "type music path (empty = silent), b = detect beats, Enter = next, Esc = back"
-        }
+        Screen::Music => "Enter = add/next, F2 = browse, F4 = beats, Delete = remove, Esc = back",
         Screen::Options => {
             "up/down = row, F2 on Output = browse, Enter on Render = check + build, q = quit"
         }
@@ -1026,6 +1220,8 @@ fn draw_browser(frame: &mut ratatui::Frame, app: &App, area: ratatui::layout::Re
         "Browse {} {}",
         if browser.mode == BrowserMode::Output {
             "output"
+        } else if browser.mode == BrowserMode::Music {
+            "music"
         } else {
             "input"
         },
@@ -1164,20 +1360,47 @@ fn preview_color(rgb: &[u8], index: usize) -> Color {
 }
 
 fn draw_music(frame: &mut ratatui::Frame, app: &App, area: ratatui::layout::Rect) {
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(5), Constraint::Min(3)])
+        .split(area);
     let text = vec![
-        Line::from("Soundtrack (cuts snap to detected beats)."),
-        Line::from(""),
+        Line::from("Enter = add typed paths / next when empty"),
         Line::from(vec![
             Span::styled("Music: ", Style::default().add_modifier(Modifier::BOLD)),
             Span::raw(&app.music_buffer),
         ]),
-        Line::from(""),
         Line::from(app.beat_message.clone()),
     ];
     frame.render_widget(
-        Paragraph::new(text).block(Block::default().borders(Borders::ALL).title("Music")),
-        area,
+        Paragraph::new(text).block(Block::default().borders(Borders::ALL).title("Music input")),
+        rows[0],
     );
+    let items: Vec<ListItem> = app
+        .music_paths
+        .iter()
+        .enumerate()
+        .map(|(index, path)| {
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy())
+                .unwrap_or_else(|| path.to_string_lossy());
+            let style = if index == app.music_selected {
+                Style::default().bg(Color::DarkGray)
+            } else {
+                Style::default()
+            };
+            ListItem::new(format!("{} {name}", index + 1)).style(style)
+        })
+        .collect();
+    let list = List::new(items).block(Block::default().borders(Borders::ALL).title(format!(
+        "Soundtrack ({} tracks, total {:.1}s)",
+        app.music_paths.len(),
+        app.music_duration
+    )));
+    let mut state = ratatui::widgets::ListState::default();
+    state.select((!app.music_paths.is_empty()).then_some(app.music_selected));
+    frame.render_stateful_widget(list, rows[1], &mut state);
 }
 
 fn draw_options(frame: &mut ratatui::Frame, app: &App, area: ratatui::layout::Rect) {
@@ -1188,11 +1411,19 @@ fn draw_options(frame: &mut ratatui::Frame, app: &App, area: ratatui::layout::Re
         ),
         (
             OptionRow::Duration,
-            format!("Duration : {:.0}s", app.duration),
+            if app.duration_music {
+                format!("Duration : music ({:.1}s)", app.music_duration)
+            } else {
+                format!("Duration : {:.0}s (Enter = music)", app.duration)
+            },
         ),
         (
             OptionRow::Output,
-            format!("Output   : {}", app.output_buffer),
+            format!(
+                "Output   : {}{}",
+                app.output_buffer,
+                if app.output_auto { " (auto)" } else { "" }
+            ),
         ),
         (OptionRow::Title, format!("Title    : {}", app.title_buffer)),
         (OptionRow::Render, "[ Render recap ]".to_string()),

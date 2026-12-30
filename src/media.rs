@@ -12,6 +12,9 @@ pub const CLIP_EXTS: &[&str] = &[
     "mp4", "mov", "mkv", "webm", "avi", "m4v", "3gp", "3g2", "mpg", "mpeg", "mts", "m2ts", "mod",
     "ts",
 ];
+pub const AUDIO_EXTS: &[&str] = &[
+    "mp3", "flac", "wav", "m4a", "aac", "ogg", "opus", "wma", "aiff", "aif",
+];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MediaKind {
@@ -53,6 +56,47 @@ pub fn kind_for_path(path: &Path) -> Option<MediaKind> {
     } else {
         None
     }
+}
+
+pub fn is_audio_file(path: &Path) -> bool {
+    AUDIO_EXTS.contains(&extension_of(path).as_str())
+}
+
+pub fn audio_duration(path: &Path) -> Result<f64> {
+    let output = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+        ])
+        .arg(path)
+        .output()
+        .with_context(|| format!("running ffprobe on {}", path.display()))?;
+    if !output.status.success() {
+        bail!(
+            "ffprobe failed for {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse::<f64>()
+        .with_context(|| format!("invalid audio duration for {}", path.display()))
+}
+
+pub fn music_duration(paths: &[PathBuf]) -> Result<f64> {
+    if paths.is_empty() {
+        bail!("no soundtrack files selected");
+    }
+    let mut total = 0.0;
+    for path in paths {
+        total += audio_duration(path)?;
+    }
+    Ok(total)
 }
 
 fn check_cancel(cancel: Option<&AtomicBool>) -> Result<()> {

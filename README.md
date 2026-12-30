@@ -75,6 +75,9 @@ $ videorecap --dry-run -m ~/music/summer.flac ~/media/trips/2026-portugal
 # render a beat-matched recap (default style: montage; FLAC needs no conversion)
 $ videorecap -m ~/music/summer.flac -t "Portugal 2026" ~/media/trips/2026-portugal
 
+# concatenate two soundtracks and match their total duration
+$ videorecap --duration-music -m ~/music/one.flac -m ~/music/two.mp3 -t "Portugal" ~/media/trips
+
 # read-only input with an explicit writable output location
 $ videorecap -o /writable/output/portugal.mp4 -m ~/music/summer.flac /readonly/trips/portugal
 
@@ -94,15 +97,18 @@ $ videorecap styles
 Inputs may be directories (searched recursively) and/or individual files, in
 any mix. Pass multiple inputs as separate arguments, for example
 `videorecap ~/media/photos ~/media/videos`, to combine media from different
-locations. Duplicate files are included only once. Output defaults to `./<name>-recap.mp4` in the **current working
-directory** for a single directory, else `./recap.mp4`; it is never written
-inside the input directory by default, so read-only inputs are supported. Use
-`-o /writable/path/recap.mp4` to choose another destination. Output is **always
-1920×1080 H.264 + AAC in an `.mp4` container** with `+faststart`. Other output
-resolutions and container extensions are rejected, and the encoded file is
-verified with ffprobe. Before a non-dry-run render, the destination is checked
-for writability **before media probing or encoding starts**. The check preserves
-existing files and removes its temporary write probe afterwards.
+locations. Duplicate files are included only once. Default output is written in
+the **current working directory** as `./<YYYYMMDD>-<Title>-<Style>-vN.mp4`, using
+the UTC date. The title comes from `--title`, the input directory, or `recap`;
+the style comes from the selected style. `N` starts at `v1` and increases past
+the highest existing version in that directory. An explicit `-o` keeps its custom
+filename. Output is never written inside the input directory by default, so
+read-only inputs are supported. Output is **always 1920×1080 H.264 + AAC in an
+`.mp4` container** with `+faststart`. Other output resolutions and container
+extensions are rejected, and the encoded file is verified with ffprobe. Before a
+non-dry-run render, the destination is checked for writability **before media
+probing or encoding starts**. The check preserves existing files and removes its
+temporary write probe afterwards.
 
 ### TUI: browsers, scan cancellation, and progress
 
@@ -112,8 +118,16 @@ Start the interface with `videorecap --tui`.
   **Enter** to open a directory or add a file, **A** to add the current directory,
   and **Esc** to return. Reopen the browser to add more locations.
 - On the options screen, select **Output** and press **F2** to browse for an
-  output directory. **Enter** opens a directory and **A** selects it while
-  preserving the MP4 filename.
+  output directory. **Enter** opens a directory and **A** selects it. Automatic
+  mode applies the dated title/style/version filename; typing a custom output
+  path disables automatic naming.
+- On the music screen, press **F2** to browse for audio. **Enter** adds typed
+  paths or moves on when the input is empty, **Delete** removes the selected
+  track, and **F4** detects the first track's beat grid. Multiple tracks are
+  concatenated in selection order and looped as one playlist when necessary.
+- On **Duration**, press **Enter** to toggle between fixed seconds and the total
+  soundtrack length. Music-length mode scales long plans and extends a final
+  photo/title or repeats the last clip window when more duration is needed.
 - Pressing **Enter** on **Render** first checks that the output is writable. An
   error stays visible in the TUI and prevents analysis and encoding from starting.
 - Press **Enter** on the input screen to scan in a background worker. While the
@@ -133,7 +147,9 @@ Start the interface with `videorecap --tui`.
 ### FLAC, GoPro, and 4K inputs
 
 - **FLAC** works directly for beat detection and as soundtrack through ffmpeg;
-  no intermediate WAV is needed. The MP4 soundtrack is encoded as AAC.
+  no intermediate WAV is needed. Multiple `-m` options form a playlist in the
+  given order; the beat grid uses the first track. The MP4 soundtrack is encoded
+  as AAC.
 - GoPro `MP4`/`MOV` inputs, including 4K and 1080p H.264/HEVC, are supported when
   the installed ffmpeg has the corresponding decoder.
 - A permanent downscaled copy of large GoPro files is **not needed**. Analysis
@@ -182,9 +198,9 @@ rather than putting a key directly in the config file.
   x264 threads per job; `--jobs 1` gives a single-job, low-memory run.
 - Keep the required 1080p output, but use `X264_PRESET=ultrafast` and the default
   `SCALE_FLAGS=fast_bilinear` in a custom style for slower CPUs.
-- The target duration is content-limited: if the selected highlights cannot
-  fill it (few inputs, `max_highlights_per_clip` caps), the video ends
-  earlier rather than repeating shots.
+- The target duration is content-limited in fixed-duration mode: if the selected
+  highlights cannot fill it, the video ends earlier rather than repeating shots.
+  Music-length mode instead fits the plan to the total soundtrack duration.
 
 ### Styles
 

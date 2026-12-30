@@ -9,7 +9,7 @@ mod style;
 mod tui;
 
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand};
+use clap::{ArgAction, Parser, Subcommand};
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -25,11 +25,11 @@ struct Cli {
     /// One or more photos, clips, or directories (searched recursively); mix locations freely
     inputs: Vec<PathBuf>,
 
-    /// Soundtrack file; beats are detected and cuts snap to the beat
-    #[arg(short, long)]
-    music: Option<PathBuf>,
+    /// Soundtrack file; repeat -m to concatenate multiple tracks (beat grid uses the first track)
+    #[arg(short, long, action = ArgAction::Append)]
+    music: Vec<PathBuf>,
 
-    /// Output .mp4 file, always 1920x1080 H.264 + AAC (default: ./<name>-recap.mp4 for one directory, else ./recap.mp4)
+    /// Output .mp4 file, always 1920x1080 H.264 + AAC (default: ./<YYYYMMDD>-<Title>-<Style>-vN.mp4)
     #[arg(short, long)]
     output: Option<PathBuf>,
 
@@ -40,6 +40,10 @@ struct Cli {
     /// Target duration in seconds (default: style default, clamped to 2-5 min)
     #[arg(short, long)]
     duration: Option<f64>,
+
+    /// Use the total soundtrack duration instead of the style duration clamp
+    #[arg(long)]
+    duration_music: bool,
 
     /// Optional title card text
     #[arg(short, long)]
@@ -145,16 +149,108 @@ pub(crate) fn progress_status(
     )
 }
 
-fn default_output(inputs: &[PathBuf]) -> PathBuf {
-    if inputs.len() == 1 && inputs[0].is_dir() {
-        let dir = &inputs[0];
-        let name = dir
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "recap".to_string());
-        return PathBuf::from(format!("{name}-recap.mp4"));
+pub(crate) fn default_title(inputs: &[PathBuf], title: Option<&str>) -> String {
+    if let Some(title) = title.filter(|title| !title.trim().is_empty()) {
+        return title.to_string();
     }
-    PathBuf::from("recap.mp4")
+    if inputs.len() == 1
+        && inputs[0].is_dir()
+        && let Some(name) = inputs[0].file_name()
+    {
+        return name.to_string_lossy().into_owned();
+    }
+    "recap".to_string()
+}
+
+fn sanitize_filename_part(value: &str) -> String {
+    let mut sanitized = String::new();
+    let mut previous_dash = false;
+    for ch in value.chars() {
+        if ch.is_alphanumeric() || ch == '-' || ch == '_' {
+            sanitized.push(ch);
+            previous_dash = false;
+        } else if !previous_dash {
+            sanitized.push('-');
+            previous_dash = true;
+        }
+    }
+    let trimmed = sanitized.trim_matches('-');
+    if trimmed.is_empty() {
+        "recap".to_string()
+    } else {
+        trimmed.chars().take(64).collect()
+    }
+}
+
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let day_of_era = z - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let mut year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
+    if month <= 2 {
+        year += 1;
+    }
+    (year, month, day)
+}
+
+fn date_stamp_from_unix(seconds: i64) -> String {
+    let (year, month, day) = civil_from_days(seconds.div_euclid(86_400));
+    format!("{year:04}{month:02}{day:02}")
+}
+
+fn utc_date_stamp() -> String {
+    let seconds = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(duration) => duration.as_secs() as i64,
+        Err(err) => -(err.duration().as_secs() as i64),
+    };
+    date_stamp_from_unix(seconds)
+}
+
+fn next_output_version(directory: &std::path::Path, prefix: &str) -> u32 {
+    let mut highest = 0;
+    if let Ok(entries) = std::fs::read_dir(directory) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(version) = name
+                .strip_prefix(prefix)
+                .and_then(|name| name.strip_suffix(".mp4"))
+                .and_then(|version| version.parse::<u32>().ok())
+            {
+                highest = highest.max(version);
+            }
+        }
+    }
+    highest + 1
+}
+
+pub(crate) fn versioned_output_path(
+    directory: &std::path::Path,
+    title: &str,
+    style: &str,
+) -> PathBuf {
+    let title = sanitize_filename_part(title);
+    let style = std::path::Path::new(style)
+        .file_stem()
+        .map(|style| style.to_string_lossy().into_owned())
+        .unwrap_or_else(|| style.to_string());
+    let style = sanitize_filename_part(&style);
+    let prefix = format!("{}-{title}-{style}-v", utc_date_stamp());
+    let version = next_output_version(directory, &prefix);
+    directory.join(format!("{prefix}{version}.mp4"))
+}
+
+fn default_output(inputs: &[PathBuf], title: Option<&str>, style: &str) -> PathBuf {
+    versioned_output_path(
+        std::path::Path::new("."),
+        &default_title(inputs, title),
+        style,
+    )
 }
 
 fn main() -> Result<()> {
@@ -225,7 +321,7 @@ fn run(cli: Cli) -> Result<()> {
     let output = cli
         .output
         .clone()
-        .unwrap_or_else(|| default_output(&cli.inputs));
+        .unwrap_or_else(|| default_output(&cli.inputs, cli.title.as_deref(), &cli.style));
     if cli.dry_run {
         render::validate_output_file(&output)?;
     } else {
@@ -253,10 +349,10 @@ fn run(cli: Cli) -> Result<()> {
     }
 
     let music = cli.music.clone();
-    if let Some(m) = music.as_ref().filter(|m| !m.is_file()) {
+    if let Some(m) = music.iter().find(|m| !m.is_file()) {
         bail!("music file not found: {}", m.display());
     }
-    let beat_grid = match music.as_ref() {
+    let beat_grid = match music.first() {
         Some(music_path) if !cli.no_beat_snap => {
             let grid = beats::detect_beats_in_file(music_path)?;
             match &grid {
@@ -271,13 +367,28 @@ fn run(cli: Cli) -> Result<()> {
         _ => None,
     };
 
+    let soundtrack_duration = if music.is_empty() {
+        0.0
+    } else {
+        media::music_duration(&music)?
+    };
+    let target_duration = if cli.duration_music {
+        if music.is_empty() {
+            bail!("--duration-music requires at least one soundtrack file");
+        }
+        Some(cli.duration.unwrap_or(soundtrack_duration))
+    } else {
+        cli.duration
+    };
+
     let edit_plan = plan::build_plan(plan::PlanRequest {
         items,
         ai: ai_config,
         style: style_config,
         music,
         beat_grid,
-        target_duration: cli.duration,
+        target_duration,
+        duration_music: cli.duration_music,
         title: cli.title.clone(),
         jobs: cli.jobs,
         beat_snap: !cli.no_beat_snap,
@@ -311,9 +422,10 @@ mod tests {
     #[test]
     fn single_directory_output_uses_current_working_directory() {
         let input = std::env::temp_dir();
-        let name = input.file_name().unwrap().to_string_lossy();
-        let output = default_output(std::slice::from_ref(&input));
-        assert_eq!(output, PathBuf::from(format!("{name}-recap.mp4")));
+        let output = default_output(std::slice::from_ref(&input), None, "montage");
+        let filename = output.file_name().unwrap().to_string_lossy();
+        assert!(filename.starts_with(&utc_date_stamp()));
+        assert!(filename.contains("-montage-v"));
         assert!(output.is_relative());
         assert!(!output.starts_with(&input));
     }
@@ -321,10 +433,56 @@ mod tests {
     #[test]
     fn multiple_inputs_use_recap_in_current_working_directory() {
         let input = std::env::temp_dir();
-        assert_eq!(
-            default_output(&[input.clone(), input]),
-            PathBuf::from("recap.mp4")
+        let output = default_output(&[input.clone(), input], None, "montage");
+        let filename = output.file_name().unwrap().to_string_lossy();
+        assert!(filename.starts_with(&utc_date_stamp()));
+        assert!(filename.contains("recap-montage-v"));
+    }
+
+    #[test]
+    fn output_versions_increment_and_titles_are_sanitized() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "videorecap-version-test-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let first = versioned_output_path(&root, "My Trip/2026", "montage");
+        assert!(
+            first
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .ends_with("-My-Trip-2026-montage-v1.mp4")
         );
+        std::fs::write(&first, b"one").unwrap();
+        let second = versioned_output_path(&root, "My Trip/2026", "montage");
+        assert!(
+            second
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .ends_with("-v2.mp4")
+        );
+        std::fs::write(&second, b"two").unwrap();
+        let third = versioned_output_path(&root, "My Trip/2026", "montage");
+        assert!(
+            third
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .ends_with("-v3.mp4")
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn utc_date_stamp_handles_known_dates() {
+        assert_eq!(date_stamp_from_unix(0), "19700101");
+        assert_eq!(date_stamp_from_unix(946_684_800), "20000101");
     }
 
     #[test]
