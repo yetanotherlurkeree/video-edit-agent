@@ -37,7 +37,10 @@ to stay usable on slow machines.
 - Montage sequencing avoids clip–photo–clip by removing the middle photo and
   targets 55% clips / 45% photos before other constraints are applied.
 - Photos are scored on sharpness and exposure, so blurry or black frames sink
-  to the bottom.
+  to the bottom. Landscape photos receive a 0.35 score bonus, while portrait
+  and square photos remain eligible. Display rotation metadata (90°/270°) is
+  respected, and black proxy-padding is excluded from sharpness measurement.
+- People detection and people counting are not performed.
 - **Beat detection**: onset-strength autocorrelation estimates BPM and phase
   of the soundtrack. Segment durations are quantized to whole beats and the
   music is seeked to the first beat, so every cut lands on the beat.
@@ -45,9 +48,6 @@ to stay usable on slow machines.
   default), `chronicle` (slower, chronological), `slideshow` (photo-forward).
   Montage can instead use `--chronological`, which sorts photos and clips
   together by natural path order and then by clip in-point.
-- Reliable multi-person photo detection is **not implemented**. Motion,
-  sharpness, and perceptual hashes cannot count people, so they are not used as
-  a substitute; this preference requires a real face detector or vision model.
 
 ### Install
 
@@ -201,15 +201,16 @@ $ videorecap --config videorecap.conf -m ~/music/summer.mp3 ~/media/trips
 
 The same `--config` option works with `--tui` and `--dry-run`. The model receives
 only candidate filenames, timestamps, durations, local scores, and analysis
-signals (motion, audio energy, sharpness, and luma). **Photos, videos, and audio
-are not uploaded.** `AI_MAX_CANDIDATES` limits the candidate list per media type
-to control latency and token usage.
+signals (motion, audio energy, sharpness, luma, and photo orientation).
+**Photos, videos, and audio are not uploaded.** `AI_MAX_CANDIDATES` limits the
+candidate list per media type to control latency and token usage.
 
 For `montage` (score ordering), the returned order is used for selection and
 sequencing. For chronological `montage`, `chronicle`, and `slideshow`, Mistral
 selects candidates but the local planner keeps chronological ordering. Missing
 API keys, network errors, invalid JSON, and unknown candidate IDs produce a
-warning and fall back to the local selection. The plan report shows whether AI was applied or the fallback was used.
+warning and fall back to the local selection. The plan report shows whether AI
+was applied or the fallback was used.
 
 Config keys: `AI_ENABLED`, `AI_PROVIDER=mistral`, `AI_MODEL`, `AI_API_KEY_ENV`,
 `AI_ENDPOINT`, `AI_TIMEOUT_SECS`, and `AI_MAX_CANDIDATES`. Use `AI_API_KEY_ENV`

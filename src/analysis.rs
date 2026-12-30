@@ -6,6 +6,7 @@ use crate::style::StyleConfig;
 use anyhow::Result;
 
 pub const AUDIO_SAMPLE_RATE: u32 = 8000;
+const LANDSCAPE_BONUS: f64 = 0.35;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AnalysisPhase {
@@ -143,15 +144,43 @@ fn mean_abs_diff(a: &[u8], b: &[u8]) -> f64 {
     }
 }
 
+fn content_bounds(frame: &[u8], width: usize, height: usize) -> (usize, usize, usize, usize) {
+    let mut left = 0;
+    while left < width && (0..height).all(|y| frame[y * width + left] == 0) {
+        left += 1;
+    }
+    let mut right = width;
+    while right > left && (0..height).all(|y| frame[y * width + right - 1] == 0) {
+        right -= 1;
+    }
+    let mut top = 0;
+    while top < height && (left..right).all(|x| frame[top * width + x] == 0) {
+        top += 1;
+    }
+    let mut bottom = height;
+    while bottom > top && (left..right).all(|x| frame[(bottom - 1) * width + x] == 0) {
+        bottom -= 1;
+    }
+    if left >= right || top >= bottom {
+        (0, 0, 0, 0)
+    } else {
+        (left, top, right, bottom)
+    }
+}
+
 fn laplacian_energy(frame: &[u8], w: usize, h: usize) -> f64 {
+    let (left, top, right, bottom) = content_bounds(frame, w, h);
+    if right - left < 3 || bottom - top < 3 {
+        return 0.0;
+    }
     let mut sum = 0f64;
     let mut n = 0u64;
-    let x_step = (w / 64).max(1);
-    let y_step = (h / 64).max(1);
-    let mut y = 1;
-    while y + 1 < h {
-        let mut x = 1;
-        while x + 1 < w {
+    let x_step = ((right - left) / 64).max(1);
+    let y_step = ((bottom - top) / 64).max(1);
+    let mut y = top + 1;
+    while y + 1 < bottom {
+        let mut x = left + 1;
+        while x + 1 < right {
             let idx = y * w + x;
             let center = frame[idx] as f64;
             let lap = 4.0 * center
@@ -278,7 +307,12 @@ pub fn score_photo(photo: &mut PhotoAnalysis, all_sharpness: &[f64]) {
     };
     let sharp = (photo.sharpness / scale).min(1.5);
     photo.normalized_sharpness = sharp;
-    photo.score = sharp - exposure_penalty(photo.luma);
+    let landscape_bonus = if photo.item.is_landscape() {
+        LANDSCAPE_BONUS
+    } else {
+        0.0
+    };
+    photo.score = sharp - exposure_penalty(photo.luma) + landscape_bonus;
 }
 
 fn slice_average(values: &[f64], from: usize, to: usize) -> f64 {
@@ -586,6 +620,72 @@ mod tests {
             audio_rms: Vec::new(),
             audio_window: 0.25,
         }
+    }
+
+    fn photo_with_size(width: u32, height: u32, sharpness: f64) -> PhotoAnalysis {
+        PhotoAnalysis {
+            item: MediaItem {
+                path: PathBuf::from(format!("{width}x{height}.jpg")),
+                kind: MediaKind::Photo,
+                duration: 0.0,
+                width,
+                height,
+            },
+            sharpness,
+            normalized_sharpness: 0.0,
+            luma: 0.5,
+            score: 0.0,
+            hash: 0,
+        }
+    }
+
+    #[test]
+    fn sharpness_ignores_black_padding() {
+        let width = 72;
+        let height = 96;
+        let content: Vec<u8> = (0..width * height)
+            .map(|index| (1 + (index * 37) % 255) as u8)
+            .collect();
+        let padded_width = 96;
+        let padded_height = 128;
+        let mut padded = vec![0; padded_width * padded_height];
+        for y in 0..height {
+            for x in 0..width {
+                padded[(y + 16) * padded_width + x + 12] = content[y * width + x];
+            }
+        }
+        assert_eq!(
+            laplacian_energy(&padded, padded_width, padded_height),
+            laplacian_energy(&content, width, height)
+        );
+    }
+
+    #[test]
+    fn landscape_bonus_prefers_landscape_without_excluding_portrait() {
+        let sharpness = [0.5];
+        let mut landscape = photo_with_size(1920, 1080, 0.5);
+        let mut portrait = photo_with_size(1080, 1920, 0.5);
+        let mut square = photo_with_size(1080, 1080, 0.5);
+        score_photo(&mut landscape, &sharpness);
+        score_photo(&mut portrait, &sharpness);
+        score_photo(&mut square, &sharpness);
+        assert!((landscape.score - 1.35).abs() < 1e-9);
+        assert_eq!(portrait.score, 1.0);
+        assert_eq!(square.score, 1.0);
+
+        let sharpness = [0.6];
+        let mut portrait = photo_with_size(1080, 1920, 0.6);
+        let mut landscape = photo_with_size(1920, 1080, 0.5);
+        score_photo(&mut portrait, &sharpness);
+        score_photo(&mut landscape, &sharpness);
+        assert!(landscape.score > portrait.score);
+
+        let sharpness = [1.0];
+        let mut sharp_portrait = photo_with_size(1080, 1920, 1.0);
+        let mut softer_landscape = photo_with_size(1920, 1080, 0.5);
+        score_photo(&mut sharp_portrait, &sharpness);
+        score_photo(&mut softer_landscape, &sharpness);
+        assert!(sharp_portrait.score > softer_landscape.score);
     }
 
     #[test]

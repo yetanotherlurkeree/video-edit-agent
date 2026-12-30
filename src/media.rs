@@ -40,6 +40,12 @@ pub struct MediaItem {
     pub height: u32,
 }
 
+impl MediaItem {
+    pub fn is_landscape(&self) -> bool {
+        self.width > self.height
+    }
+}
+
 pub fn extension_of(path: &Path) -> String {
     path.extension()
         .and_then(|e| e.to_str())
@@ -235,6 +241,28 @@ pub fn presample_clip_paths(paths: &[PathBuf], limit: usize) -> Vec<PathBuf> {
         .collect()
 }
 
+fn display_dimensions(stream: &Value, width: u32, height: u32) -> (u32, u32) {
+    let side_data_rotation = stream["side_data_list"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find_map(|side_data| {
+            side_data["rotation"]
+                .as_i64()
+                .or_else(|| side_data["rotation"].as_f64().map(|value| value as i64))
+        });
+    let tag_rotation = stream["tags"]["rotate"]
+        .as_str()
+        .and_then(|value| value.parse::<i64>().ok())
+        .or_else(|| stream["tags"]["rotate"].as_i64());
+    let rotation = side_data_rotation.or(tag_rotation).unwrap_or(0);
+    if matches!(rotation.rem_euclid(360), 90 | 270) {
+        (height, width)
+    } else {
+        (width, height)
+    }
+}
+
 pub fn probe_media(path: &Path) -> Result<MediaItem> {
     let kind = kind_for_path(path)
         .with_context(|| format!("unsupported media type: {}", path.display()))?;
@@ -266,6 +294,7 @@ pub fn probe_media(path: &Path) -> Result<MediaItem> {
             if stream["codec_type"] == "video" && width == 0 {
                 width = stream["width"].as_u64().unwrap_or(0) as u32;
                 height = stream["height"].as_u64().unwrap_or(0) as u32;
+                (width, height) = display_dimensions(stream, width, height);
                 stream_duration = stream["duration"]
                     .as_str()
                     .and_then(|d| d.parse::<f64>().ok());
@@ -438,6 +467,22 @@ mod tests {
         let cancel = AtomicBool::new(true);
         assert!(scan_inputs_progress(&[PathBuf::from(".")], &cancel, |_| {}).is_err());
         assert!(probe_all_progress(&[], 1, &cancel, |_, _| {}).is_err());
+    }
+
+    #[test]
+    fn display_dimensions_account_for_quarter_turn_rotation() {
+        let side_data = serde_json::json!({"side_data_list": [{"rotation": -90}]});
+        assert_eq!(display_dimensions(&side_data, 1920, 1080), (1080, 1920));
+
+        let tag = serde_json::json!({"tags": {"rotate": "270"}});
+        assert_eq!(display_dimensions(&tag, 1920, 1080), (1080, 1920));
+
+        let upside_down = serde_json::json!({"side_data_list": [{"rotation": 180}]});
+        assert_eq!(display_dimensions(&upside_down, 1920, 1080), (1920, 1080));
+        assert_eq!(
+            display_dimensions(&serde_json::json!({}), 1080, 1920),
+            (1080, 1920)
+        );
     }
 
     #[test]

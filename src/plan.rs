@@ -88,6 +88,7 @@ impl CandidateItem {
                 audio_energy: None,
                 sharpness: Some(photo.normalized_sharpness),
                 luma: Some(photo.luma),
+                landscape: Some(photo.item.is_landscape()),
             },
             SelectedItem::Clip(window) => AiCandidate {
                 id: self.id.clone(),
@@ -100,6 +101,7 @@ impl CandidateItem {
                 audio_energy: Some(window.audio_energy),
                 sharpness: Some(window.sharpness),
                 luma: Some(window.luma),
+                landscape: None,
             },
         }
     }
@@ -703,6 +705,37 @@ mod tests {
             score: 0.0,
             zoom_in: true,
         }
+    }
+
+    #[test]
+    fn ai_candidates_include_orientation_for_photos_only() {
+        let analyses = vec![clip_analysis("clip.mp4")];
+        let landscape = CandidateItem {
+            id: "p1".to_string(),
+            item: photo_item("landscape.jpg", 1, 1.0),
+        }
+        .to_ai_candidate(&analyses);
+        assert_eq!(landscape.landscape, Some(true));
+
+        let mut portrait_item = photo_item("portrait.jpg", 100, 1.0);
+        let SelectedItem::Photo(photo) = &mut portrait_item else {
+            unreachable!()
+        };
+        photo.item.width = 1080;
+        photo.item.height = 1920;
+        let portrait = CandidateItem {
+            id: "p2".to_string(),
+            item: portrait_item,
+        }
+        .to_ai_candidate(&analyses);
+        assert_eq!(portrait.landscape, Some(false));
+
+        let clip = CandidateItem {
+            id: "c1".to_string(),
+            item: clip_item(0, 0.0, 200, 1.0),
+        }
+        .to_ai_candidate(&analyses);
+        assert_eq!(clip.landscape, None);
     }
 
     #[test]
