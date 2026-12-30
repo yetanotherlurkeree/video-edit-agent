@@ -2,7 +2,7 @@ use crate::Cli;
 use crate::media::{self, MediaKind};
 use crate::style::StyleConfig;
 use anyhow::{Context, Result, bail};
-use crossterm::event::{self, Event, KeyCode, KeyEvent};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -288,6 +288,9 @@ impl App {
         self.scan_job = Some(ScanJob { cancel, receiver });
         self.screen = Screen::Scanning;
         self.message = "scanning directories...".to_string();
+        let scan_limit = StyleConfig::builtin(StyleConfig::names()[self.style_index])
+            .map(|style| style.analysis_scan_limit)
+            .unwrap_or(512);
         let started = std::time::Instant::now();
         std::thread::spawn(move || {
             let result = (|| {
@@ -305,6 +308,15 @@ impl App {
                         last_scan_update = std::time::Instant::now();
                     }
                 })?;
+                let path_total = paths.len();
+                let paths = media::presample_clip_paths(&paths, scan_limit);
+                if paths.len() < path_total {
+                    let _ = sender.send(ScanMessage::Status(format!(
+                        "uniform clip sample {}/{} paths before probing",
+                        paths.len(),
+                        path_total
+                    )));
+                }
                 let _ = sender.send(ScanMessage::Status(format!(
                     "probing {} media files...",
                     paths.len()
@@ -992,8 +1004,14 @@ fn handle_media_screen(app: &mut App, key: KeyEvent) -> bool {
 }
 
 fn handle_music_screen(app: &mut App, key: KeyEvent) -> bool {
+    if let KeyCode::Char(c) = key.code {
+        if c == 'q' && key.modifiers.contains(KeyModifiers::CONTROL) {
+            return true;
+        }
+        handle_text_key(key, &mut app.music_buffer);
+        return false;
+    }
     match key.code {
-        KeyCode::Char('q') => return true,
         KeyCode::Esc => app.screen = Screen::Media,
         KeyCode::Enter => app.add_typed_music(),
         KeyCode::F(2) => app.open_music_browser(),
@@ -1015,6 +1033,24 @@ fn handle_music_screen(app: &mut App, key: KeyEvent) -> bool {
 }
 
 fn handle_options_screen(app: &mut App, key: KeyEvent) -> Option<Finished> {
+    if matches!(app.option_row, OptionRow::Title | OptionRow::Output)
+        && matches!(key.code, KeyCode::Char(_) | KeyCode::Backspace)
+    {
+        match app.option_row {
+            OptionRow::Output => {
+                if handle_text_key(key, &mut app.output_buffer) {
+                    app.output_auto = false;
+                }
+            }
+            OptionRow::Title => {
+                if handle_text_key(key, &mut app.title_buffer) && app.output_auto {
+                    app.refresh_auto_output();
+                }
+            }
+            _ => unreachable!(),
+        }
+        return None;
+    }
     match key.code {
         KeyCode::Char('q')
             if app.option_row != OptionRow::Title && app.option_row != OptionRow::Output =>
@@ -1170,7 +1206,9 @@ fn draw(frame: &mut ratatui::Frame, app: &App) {
         Screen::Media => {
             "up/down = move + preview, space = include/exclude, a = all, Enter = next, q = quit"
         }
-        Screen::Music => "Enter = add/next, F2 = browse, F4 = beats, Delete = remove, Esc = back",
+        Screen::Music => {
+            "Enter = add/next, F2 = browse, F4 = beats, Delete = remove, Ctrl+Q = quit"
+        }
         Screen::Options => {
             "up/down = row, F2 on Output = browse, Enter on Render = check + build, q = quit"
         }
@@ -1565,5 +1603,59 @@ mod tests {
     #[test]
     fn unclosed_quotes_are_rejected() {
         assert!(parse_input_paths("'/media/unfinished").is_err());
+    }
+
+    fn test_cli() -> Cli {
+        Cli {
+            command: None,
+            inputs: Vec::new(),
+            music: Vec::new(),
+            output: None,
+            style: "montage".to_string(),
+            duration: None,
+            duration_music: false,
+            title: None,
+            config: None,
+            tui: true,
+            dry_run: true,
+            jobs: 1,
+            no_beat_snap: false,
+            final_encode: false,
+            keep_work: false,
+            analysis_fps: None,
+            encoder_threads: None,
+        }
+    }
+
+    #[test]
+    fn text_options_accept_all_characters_without_triggering_shortcuts() {
+        let text = "rqhjklQ RJK é'!?";
+        for row in [OptionRow::Title, OptionRow::Output] {
+            let mut app = App::new(&test_cli());
+            app.option_row = row;
+            app.output_auto = false;
+            app.title_buffer.clear();
+            app.output_buffer.clear();
+            for ch in text.chars() {
+                assert!(
+                    handle_options_screen(&mut app, KeyEvent::from(KeyCode::Char(ch))).is_none()
+                );
+            }
+            match row {
+                OptionRow::Title => assert_eq!(app.title_buffer, text),
+                OptionRow::Output => assert_eq!(app.output_buffer, text),
+                _ => unreachable!(),
+            }
+            assert!(app.option_row == row);
+            assert!(app.message != "__quit__");
+        }
+    }
+
+    #[test]
+    fn shortcuts_still_work_outside_text_options() {
+        let mut app = App::new(&test_cli());
+        app.option_row = OptionRow::Style;
+        handle_options_screen(&mut app, KeyEvent::from(KeyCode::Char('r')));
+        assert!(app.option_row == OptionRow::Render);
     }
 }

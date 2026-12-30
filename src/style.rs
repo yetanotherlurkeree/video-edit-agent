@@ -34,6 +34,8 @@ pub struct StyleConfig {
     pub scale_flags: String,
     pub order: SegmentOrder,
     pub analysis_fps: u32,
+    pub analysis_scan_limit: usize,
+    pub analysis_clip_limit: usize,
     pub proxy_width: u32,
     pub proxy_height: u32,
 }
@@ -63,6 +65,8 @@ impl StyleConfig {
             scale_flags: "fast_bilinear".to_string(),
             order: SegmentOrder::Score,
             analysis_fps: 8,
+            analysis_scan_limit: 512,
+            analysis_clip_limit: 64,
             proxy_width: 128,
             proxy_height: 96,
         }
@@ -217,6 +221,8 @@ impl StyleConfig {
                 }
             }
             "ANALYSIS_FPS" => num!(analysis_fps, u32),
+            "ANALYSIS_SCAN_LIMIT" => num!(analysis_scan_limit, usize),
+            "ANALYSIS_CLIP_LIMIT" => num!(analysis_clip_limit, usize),
             "PROXY_WIDTH" => num!(proxy_width, u32),
             "PROXY_HEIGHT" => num!(proxy_height, u32),
             // Accepted for compatibility with the bash style files; unused here.

@@ -1,6 +1,6 @@
 use crate::ai::{self, AiCandidate, AiConfig};
 use crate::analysis::{
-    ClipAnalysis, PhotoAnalysis, ScoredWindow, analyze_items, score_clip_windows,
+    AnalysisPhase, ClipAnalysis, PhotoAnalysis, ScoredWindow, analyze_items, score_clip_windows,
     select_highlight_windows,
 };
 use crate::beats::BeatGrid;
@@ -138,19 +138,29 @@ pub fn build_plan(request: PlanRequest) -> Result<EditPlan> {
         request.items.len(),
         request.jobs
     );
-    let started = std::time::Instant::now();
+    let mut current_phase = AnalysisPhase::QuickScan;
+    let mut phase_started = std::time::Instant::now();
     let mut last_update = std::time::Instant::now();
-    let (clips, mut photos) =
-        analyze_items(&request.items, &style, request.jobs, |completed, total| {
-            if completed == total || last_update.elapsed() >= std::time::Duration::from_millis(200)
-            {
-                eprintln!(
-                    "analysing {}",
-                    crate::progress_status(completed, total, started)
-                );
-                last_update = std::time::Instant::now();
-            }
-        });
+    let (clips, mut photos) = analyze_items(&request.items, &style, request.jobs, |progress| {
+        if progress.phase != current_phase {
+            current_phase = progress.phase;
+            phase_started = std::time::Instant::now();
+            last_update = phase_started;
+        }
+        if progress.completed == progress.total
+            || last_update.elapsed() >= std::time::Duration::from_millis(200)
+        {
+            let phase = match progress.phase {
+                AnalysisPhase::QuickScan => "quick scan",
+                AnalysisPhase::FullAnalysis => "full analysis",
+            };
+            eprintln!(
+                "{phase} {}",
+                crate::progress_status(progress.completed, progress.total, phase_started)
+            );
+            last_update = std::time::Instant::now();
+        }
+    });
     if clips.is_empty() && photos.is_empty() {
         bail!("nothing usable: all media failed analysis");
     }

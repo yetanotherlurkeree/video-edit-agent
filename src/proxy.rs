@@ -89,6 +89,101 @@ pub fn decode_gray_proxy(
     })
 }
 
+pub fn decode_gray_keyframes(
+    path: &Path,
+    max_frames: usize,
+    width: u32,
+    height: u32,
+    scale_flags: &str,
+) -> Result<GrayProxy> {
+    let args: Vec<String> = vec![
+        "-v".into(),
+        "error".into(),
+        "-skip_frame".into(),
+        "nokey".into(),
+        "-i".into(),
+        path.to_string_lossy().into_owned(),
+        "-an".into(),
+        "-vf".into(),
+        format!(
+            "fps=1,scale={width}:{height}:force_original_aspect_ratio=decrease:flags={scale_flags},pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black,format=gray"
+        ),
+        "-frames:v".into(),
+        max_frames.to_string(),
+        "-f".into(),
+        "rawvideo".into(),
+        "-".into(),
+    ];
+    let bytes = run_ffmpeg_capture(&args)?;
+    let frame_size = (width * height) as usize;
+    let usable = bytes.len() / frame_size * frame_size;
+    if usable == 0 {
+        bail!("no keyframes decoded for {}", path.display());
+    }
+    Ok(GrayProxy {
+        width: width as usize,
+        height: height as usize,
+        fps: 1.0,
+        frames: bytes[..usable].to_vec(),
+    })
+}
+
+pub fn decode_gray_samples(
+    path: &Path,
+    timestamps: &[f64],
+    width: u32,
+    height: u32,
+    scale_flags: &str,
+) -> Result<GrayProxy> {
+    if timestamps.is_empty() {
+        bail!("at least one sample timestamp is required");
+    }
+    let mut args: Vec<String> = vec!["-v".into(), "error".into()];
+    for timestamp in timestamps {
+        args.extend([
+            "-ss".into(),
+            format!("{:.3}", timestamp.max(0.0)),
+            "-i".into(),
+            path.to_string_lossy().into_owned(),
+        ]);
+    }
+    args.push("-an".into());
+    let mut filters = Vec::new();
+    for index in 0..timestamps.len() {
+        filters.push(format!(
+            "[{index}:v]trim=end_frame=1,scale={width}:{height}:force_original_aspect_ratio=decrease:flags={scale_flags},pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black,setsar=1[v{index}]"
+        ));
+    }
+    let inputs = (0..timestamps.len())
+        .map(|index| format!("[v{index}]"))
+        .collect::<String>();
+    filters.push(format!(
+        "{inputs}concat=n={}:v=1:a=0,format=gray",
+        timestamps.len()
+    ));
+    args.extend([
+        "-filter_complex".into(),
+        filters.join(";"),
+        "-frames:v".into(),
+        timestamps.len().to_string(),
+        "-f".into(),
+        "rawvideo".into(),
+        "-".into(),
+    ]);
+    let bytes = run_ffmpeg_capture(&args)?;
+    let frame_size = (width * height) as usize;
+    let usable = bytes.len() / frame_size * frame_size;
+    if usable == 0 {
+        bail!("no sample frames decoded for {}", path.display());
+    }
+    Ok(GrayProxy {
+        width: width as usize,
+        height: height as usize,
+        fps: 1.0,
+        frames: bytes[..usable].to_vec(),
+    })
+}
+
 pub fn decode_pcm_mono(path: &Path, sample_rate: u32) -> Result<Vec<f32>> {
     let args: Vec<String> = vec![
         "-v".into(),

@@ -192,6 +192,49 @@ fn collect_dir(
     Ok(())
 }
 
+pub fn uniform_sample_indices(total: usize, limit: usize) -> Vec<usize> {
+    if limit == 0 || total <= limit {
+        return (0..total).collect();
+    }
+    if limit == 1 {
+        return vec![total / 2];
+    }
+    (0..limit)
+        .map(|index| index * (total - 1) / (limit - 1))
+        .collect()
+}
+
+pub fn presample_clip_paths(paths: &[PathBuf], limit: usize) -> Vec<PathBuf> {
+    let clip_count = paths
+        .iter()
+        .filter(|path| kind_for_path(path) == Some(MediaKind::Clip))
+        .count();
+    if limit == 0 || clip_count <= limit {
+        return paths.to_vec();
+    }
+    let mut selected = vec![false; paths.len()];
+    let samples = uniform_sample_indices(clip_count, limit);
+    let mut clip_index = 0;
+    for (index, path) in paths.iter().enumerate() {
+        match kind_for_path(path) {
+            Some(MediaKind::Photo) => selected[index] = true,
+            Some(MediaKind::Clip) => {
+                if samples.binary_search(&clip_index).is_ok() {
+                    selected[index] = true;
+                }
+                clip_index += 1;
+            }
+            None => selected[index] = true,
+        }
+    }
+    paths
+        .iter()
+        .zip(selected)
+        .filter(|(_, selected)| *selected)
+        .map(|(path, _)| path.clone())
+        .collect()
+}
+
 pub fn probe_media(path: &Path) -> Result<MediaItem> {
     let kind = kind_for_path(path)
         .with_context(|| format!("unsupported media type: {}", path.display()))?;
@@ -395,5 +438,31 @@ mod tests {
         let cancel = AtomicBool::new(true);
         assert!(scan_inputs_progress(&[PathBuf::from(".")], &cancel, |_| {}).is_err());
         assert!(probe_all_progress(&[], 1, &cancel, |_, _| {}).is_err());
+    }
+
+    #[test]
+    fn presampling_is_uniform_and_keeps_all_photos() {
+        assert_eq!(uniform_sample_indices(10, 3), [0, 4, 9]);
+        assert_eq!(uniform_sample_indices(10, 1), [5]);
+        let mut paths: Vec<PathBuf> = (0..10)
+            .map(|index| PathBuf::from(format!("clip-{index:02}.mp4")))
+            .collect();
+        paths.push(PathBuf::from("photo-0.jpg"));
+        paths.push(PathBuf::from("photo-1.jpg"));
+        let sampled = presample_clip_paths(&paths, 3);
+        let names: Vec<String> = sampled
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "clip-00.mp4",
+                "clip-04.mp4",
+                "clip-09.mp4",
+                "photo-0.jpg",
+                "photo-1.jpg"
+            ]
+        );
     }
 }

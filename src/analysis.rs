@@ -1,9 +1,24 @@
 use crate::media::{MediaItem, MediaKind};
-use crate::proxy::{GrayProxy, decode_gray_proxy, decode_pcm_mono};
+use crate::proxy::{
+    GrayProxy, decode_gray_keyframes, decode_gray_proxy, decode_gray_samples, decode_pcm_mono,
+};
 use crate::style::StyleConfig;
 use anyhow::Result;
 
 pub const AUDIO_SAMPLE_RATE: u32 = 8000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnalysisPhase {
+    QuickScan,
+    FullAnalysis,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct AnalysisProgress {
+    pub phase: AnalysisPhase,
+    pub completed: usize,
+    pub total: usize,
+}
 
 #[derive(Default, Debug)]
 pub struct FrameFeatures {
@@ -180,6 +195,20 @@ pub fn analyze_photo(item: &MediaItem, style: &StyleConfig) -> Result<PhotoAnaly
     })
 }
 
+fn quick_clip_score(item: &MediaItem, style: &StyleConfig) -> Result<f64> {
+    let duration = item.duration.max(0.1);
+    let timestamps = [0.2, 0.8].map(|fraction| fraction * duration);
+    let proxy = decode_gray_samples(&item.path, &timestamps, 64, 48, &style.scale_flags)
+        .or_else(|_| decode_gray_keyframes(&item.path, 8, 64, 48, &style.scale_flags))?;
+    let features = compute_frame_features(&proxy);
+    let count = proxy.frame_count();
+    let motion = slice_average(&features.motion, 0, count);
+    let motion_peak = features.motion.iter().copied().fold(0.0, f64::max);
+    let sharpness = slice_average(&features.sharpness, 0, count);
+    let luma = slice_average(&features.luma, 0, count);
+    Ok(motion + 0.6 * motion_peak + 0.4 * sharpness - exposure_penalty(luma))
+}
+
 fn normalized(values: &[f64]) -> Vec<f64> {
     if values.is_empty() {
         return Vec::new();
@@ -326,32 +355,111 @@ pub fn analyze_items<F>(
     mut progress: F,
 ) -> (Vec<ClipAnalysis>, Vec<PhotoAnalysis>)
 where
-    F: FnMut(usize, usize),
+    F: FnMut(AnalysisProgress),
 {
-    let mut clips = Vec::new();
+    let mut clip_indices: Vec<usize> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.kind == MediaKind::Clip && item.duration >= 0.5)
+        .map(|(index, _)| index)
+        .collect();
+    if style.analysis_scan_limit > 0 && clip_indices.len() > style.analysis_scan_limit {
+        let limit = style.analysis_scan_limit;
+        let source = clip_indices.clone();
+        clip_indices = crate::media::uniform_sample_indices(source.len(), limit)
+            .into_iter()
+            .map(|position| source[position])
+            .collect();
+    }
+    let mut scan_indexed: Vec<(usize, &MediaItem)> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.kind == MediaKind::Photo)
+        .collect();
+    scan_indexed.extend(clip_indices.iter().map(|index| (*index, &items[*index])));
+    scan_indexed.sort_by_key(|(index, _)| *index);
+    if scan_indexed.len() < items.len() {
+        eprintln!(
+            "quick scan sampling {}/{} items",
+            scan_indexed.len(),
+            items.len()
+        );
+    }
+    let mut quick_clips = Vec::new();
     let mut photos = Vec::new();
     let mut completed = 0;
-    for chunk in items.chunks(jobs.max(1)) {
+    for chunk in scan_indexed.chunks(jobs.max(1)) {
         let results: Vec<_> = std::thread::scope(|scope| {
             let handles: Vec<_> = chunk
                 .iter()
-                .map(|item| {
+                .map(|(_, item)| {
                     scope.spawn(move || match item.kind {
-                        MediaKind::Clip => analyze_clip(item, style).map(AnalysisResult::Clip),
-                        MediaKind::Photo => analyze_photo(item, style).map(AnalysisResult::Photo),
+                        MediaKind::Clip => quick_clip_score(item, style).map(QuickResult::Clip),
+                        MediaKind::Photo => analyze_photo(item, style).map(QuickResult::Photo),
                     })
                 })
                 .collect();
             handles.into_iter().map(|h| h.join().unwrap()).collect()
         });
+        for ((index, item), result) in chunk.iter().zip(results) {
+            match result {
+                Ok(QuickResult::Clip(score)) => quick_clips.push((*index, score)),
+                Ok(QuickResult::Photo(photo)) => photos.push(photo),
+                Err(err) => eprintln!(
+                    "WARN: quick scan failed for {}: {err:#}",
+                    item.path.display()
+                ),
+            }
+            completed += 1;
+            progress(AnalysisProgress {
+                phase: AnalysisPhase::QuickScan,
+                completed,
+                total: scan_indexed.len(),
+            });
+        }
+    }
+
+    let clip_total = quick_clips.len();
+    quick_clips.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| items[a.0].path.cmp(&items[b.0].path))
+    });
+    let limit = if style.analysis_clip_limit == 0 {
+        clip_total
+    } else {
+        style.analysis_clip_limit.min(clip_total)
+    };
+    let mut selected: Vec<usize> = quick_clips
+        .into_iter()
+        .take(limit)
+        .map(|(index, _)| index)
+        .collect();
+    selected.sort_unstable();
+    eprintln!("selected {limit}/{clip_total} clips for full analysis");
+    let selected_items: Vec<&MediaItem> = selected.iter().map(|index| &items[*index]).collect();
+
+    let mut clips = Vec::new();
+    let mut completed = 0;
+    for chunk in selected_items.chunks(jobs.max(1)) {
+        let results: Vec<_> = std::thread::scope(|scope| {
+            let handles: Vec<_> = chunk
+                .iter()
+                .map(|item| scope.spawn(move || analyze_clip(item, style)))
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
         for (item, result) in chunk.iter().zip(results) {
             match result {
-                Ok(AnalysisResult::Clip(c)) => clips.push(c),
-                Ok(AnalysisResult::Photo(p)) => photos.push(p),
+                Ok(analysis) => clips.push(analysis),
                 Err(err) => eprintln!("WARN: analysis failed for {}: {err:#}", item.path.display()),
             }
             completed += 1;
-            progress(completed, items.len());
+            progress(AnalysisProgress {
+                phase: AnalysisPhase::FullAnalysis,
+                completed,
+                total: selected_items.len(),
+            });
         }
     }
     clips.sort_by(|a, b| a.item.path.cmp(&b.item.path));
@@ -363,7 +471,7 @@ where
     (clips, photos)
 }
 
-enum AnalysisResult {
-    Clip(ClipAnalysis),
+enum QuickResult {
+    Clip(f64),
     Photo(PhotoAnalysis),
 }

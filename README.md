@@ -18,11 +18,16 @@ to stay usable on slow machines.
 
 ### What makes the edit "smart" (no model needed)
 
-- Every clip is decoded once to a tiny grey proxy (default 128×96 @ 8 fps)
-  plus mono 8 kHz audio. In Rust it then computes per-frame **motion**, 
-  **sharpness** (Laplacian energy), **exposure**, and per-window **audio
-  energy**. Candidate windows are scored from these signals; the best
-  non-overlapping windows become the highlights.
+- Large collections are uniformly presampled to at most 512 clips **before**
+  ffprobe. A quick scan compares two small frames per clip (20% and 80%), then
+  only the best 64 clips receive the full 128×96 @ 8 fps proxy and mono 8 kHz
+  audio analysis. `ANALYSIS_SCAN_LIMIT` and `ANALYSIS_CLIP_LIMIT` control both
+  stages; `0` makes either stage exhaustive. Presampling is a heuristic and can
+  miss a highlight outside the sample, so raise the limits or use `0` when
+  exhaustive quality is more important than speed.
+- Full analysis computes per-frame **motion**, **sharpness** (Laplacian energy),
+  **exposure**, and per-window **audio energy**. Candidate windows are scored
+  from these signals; the best non-overlapping windows become the highlights.
 - Photos are scored on sharpness and exposure, so blurry or black frames sink
   to the bottom.
 - **Beat detection**: onset-strength autocorrelation estimates BPM and phase
@@ -125,6 +130,7 @@ Start the interface with `videorecap --tui`.
   paths or moves on when the input is empty, **Delete** removes the selected
   track, and **F4** detects the first track's beat grid. Multiple tracks are
   concatenated in selection order and looped as one playlist when necessary.
+  **Ctrl+Q** quits without interfering with typed characters.
 - On **Duration**, press **Enter** to toggle between fixed seconds and the total
   soundtrack length. Music-length mode scales long plans and extends a final
   photo/title or repeats the last clip window when more duration is needed.
@@ -134,15 +140,17 @@ Start the interface with `videorecap --tui`.
   interface remains responsive, press **Esc** or **S** to stop the scan; **Q**
   quits the TUI.
 - Probing, analysis, and rendering show completed/total counts, percentages,
-  elapsed time, and an estimated ETA. Directory scanning shows directory/file
-  counts because its total is not known in advance. ETA is an estimate based on
-  the current average speed.
+  elapsed time, and an estimated ETA. Quick scan and full analysis have separate
+  ETA timers. Directory scanning shows directory/file counts because its total
+  is not known in advance. ETA is an estimate based on the current average speed.
 - The media list scrolls to keep the selection visible. The right panel shows
   the selected file's metadata and an RGB frame preview: the first frame for a
   photo and the midpoint for a clip. Previews are generated asynchronously with
   ffmpeg; stale requests are cancelled when the selection moves quickly.
 - Manually entered paths can be separated by spaces. Quote paths containing
-  spaces, for example `'/media/my photos' "/media/my videos"`.
+  spaces, for example `'/media/my photos' "/media/my videos"`. Title and Output
+  use an explicit text-input mode: every character is inserted without triggering
+  option shortcuts.
 
 ### FLAC, GoPro, and 4K inputs
 
@@ -194,8 +202,10 @@ rather than putting a key directly in the config file.
   parallel (`--jobs`, default min(CPU count, 4)), then concatenated and muxed
   with the soundtrack without a second video encode. `--final-encode` trades
   speed for overall fade in/out.
-- `--analysis-fps 4` halves analysis decode work; `--encoder-threads N` caps
-  x264 threads per job; `--jobs 1` gives a single-job, low-memory run.
+- `--analysis-fps 4` halves full-analysis decode work; lower
+  `ANALYSIS_SCAN_LIMIT` and `ANALYSIS_CLIP_LIMIT` reduce the number of clips
+  analyzed. `--encoder-threads N` caps x264 threads per job; `--jobs 1` gives a
+  single-job, low-memory run.
 - Keep the required 1080p output, but use `X264_PRESET=ultrafast` and the default
   `SCALE_FLAGS=fast_bilinear` in a custom style for slower CPUs.
 - The target duration is content-limited in fixed-duration mode: if the selected
@@ -210,7 +220,8 @@ Built-ins: `montage`, `chronicle`, `slideshow`. Custom styles use the same
 specific keys: `PHOTO_BEATS`, `CLIP_BEATS` (segment lengths in beats),
 `MIN_DURATION`, `MAX_DURATION`, `DEFAULT_DURATION`, `PHOTO_RATIO`,
 `MAX_HIGHLIGHTS_PER_CLIP`, `WINDOW_SEC`, `WINDOW_STEP`, `ORDER`
-(`score|chronological`), `ANALYSIS_FPS`, `PROXY_WIDTH`, `PROXY_HEIGHT`, and
+(`score|chronological`), `ANALYSIS_FPS`, `ANALYSIS_SCAN_LIMIT`,
+`ANALYSIS_CLIP_LIMIT`, `PROXY_WIDTH`, `PROXY_HEIGHT`, and
 `SCALE_FLAGS` (`fast_bilinear`, `bilinear`, `bicubic`, or `lanczos`). `W` and `H`
 may be present for compatibility but must remain `1920` and `1080`.
 Pass a style with `-s name` (found in `./styles` or next to the binary) or

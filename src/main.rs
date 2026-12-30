@@ -332,6 +332,15 @@ fn run(cli: Cli) -> Result<()> {
     if paths.is_empty() {
         bail!("no photos or clips found in the given inputs");
     }
+    let path_total = paths.len();
+    let paths = media::presample_clip_paths(&paths, style_config.analysis_scan_limit);
+    if paths.len() < path_total {
+        eprintln!(
+            "uniform clip sample {}/{} paths before probing",
+            paths.len(),
+            path_total
+        );
+    }
     eprintln!("probing {} media files...", paths.len());
     let started = std::time::Instant::now();
     let mut last_update = std::time::Instant::now();
