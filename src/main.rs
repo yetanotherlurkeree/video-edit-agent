@@ -417,6 +417,17 @@ fn run(cli: Cli) -> Result<()> {
         jobs: cli.jobs,
         beat_snap: !cli.no_beat_snap,
     })?;
+    let edit_plan = if cli.tui && !cli.dry_run {
+        match tui::review_plan(edit_plan)? {
+            Some(plan) => plan,
+            None => {
+                eprintln!("render cancelled during fragment review");
+                return Ok(());
+            }
+        }
+    } else {
+        edit_plan
+    };
 
     plan::print_plan(&edit_plan);
     if cli.dry_run {

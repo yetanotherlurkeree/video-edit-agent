@@ -40,6 +40,7 @@ pub struct PlannedSegment {
 #[derive(Debug)]
 pub struct EditPlan {
     pub segments: Vec<PlannedSegment>,
+    pub reserve_clips: Vec<PlannedSegment>,
     pub total_duration: f64,
     pub music: Vec<PathBuf>,
     pub beat_grid: Option<BeatGrid>,
@@ -47,6 +48,76 @@ pub struct EditPlan {
     pub title: Option<String>,
     pub ai_status: String,
     pub warnings: Vec<String>,
+}
+
+impl EditPlan {
+    pub fn recalculate_duration(&mut self) {
+        self.total_duration = self.segments.iter().map(|segment| segment.duration).sum();
+    }
+
+    pub fn sort_chronological(&mut self) {
+        self.segments.sort_by(|a, b| match (a.kind, b.kind) {
+            (PlannedKind::Title, PlannedKind::Title) => std::cmp::Ordering::Equal,
+            (PlannedKind::Title, _) => std::cmp::Ordering::Less,
+            (_, PlannedKind::Title) => std::cmp::Ordering::Greater,
+            _ => {
+                let path_a = a
+                    .source
+                    .as_ref()
+                    .map(|path| path.to_string_lossy())
+                    .unwrap_or_default();
+                let path_b = b
+                    .source
+                    .as_ref()
+                    .map(|path| path.to_string_lossy())
+                    .unwrap_or_default();
+                natural_cmp(&path_a, &path_b).then_with(|| {
+                    a.in_point
+                        .partial_cmp(&b.in_point)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+            }
+        });
+    }
+
+    pub fn validate_unique_clips(&self) -> Result<()> {
+        let mut planned = HashSet::new();
+        for segment in &self.segments {
+            if segment.kind != PlannedKind::Clip {
+                continue;
+            }
+            let source = segment
+                .source
+                .as_ref()
+                .context("clip segment has no source")?;
+            if !planned.insert(source) {
+                bail!("duplicate clip source in plan: {}", source.display());
+            }
+        }
+        let mut reserve = HashSet::new();
+        for segment in &self.reserve_clips {
+            if segment.kind != PlannedKind::Clip {
+                bail!("reserve bank contains a non-clip segment");
+            }
+            let source = segment
+                .source
+                .as_ref()
+                .context("reserve clip has no source")?;
+            if planned.contains(source) {
+                bail!(
+                    "reserve clip is already present in the plan: {}",
+                    source.display()
+                );
+            }
+            if !reserve.insert(source) {
+                bail!(
+                    "duplicate clip source in reserve bank: {}",
+                    source.display()
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 pub struct PlanRequest {
@@ -146,6 +217,12 @@ impl SelectedItem {
 pub fn build_plan(request: PlanRequest) -> Result<EditPlan> {
     let style = request.style;
     let mut warnings = Vec::new();
+    if style.max_highlights_per_clip != 1 {
+        warnings.push(
+            "multiple highlights per source clip are disabled; each clip is used at most once"
+                .to_string(),
+        );
+    }
     if request.items.is_empty() {
         bail!("no photos or clips found");
     }
@@ -246,22 +323,21 @@ pub fn build_plan(request: PlanRequest) -> Result<EditPlan> {
             .collect(),
         style.similarity_threshold,
     );
-    let selected_windows = select_highlight_windows(
-        windows,
-        style.max_highlights_per_clip,
-        usize::MAX,
-        style.similarity_threshold,
-    );
-    let clip_candidates = deduplicate_candidates(
-        selected_windows
-            .iter()
-            .enumerate()
-            .map(|(index, window)| CandidateItem {
-                id: format!("c{index}"),
-                item: SelectedItem::Clip(window.clone()),
-            })
-            .collect(),
-        style.similarity_threshold,
+    let selected_windows =
+        select_highlight_windows(windows, 1, usize::MAX, style.similarity_threshold);
+    let clip_candidates = deduplicate_clip_sources(
+        deduplicate_candidates(
+            selected_windows
+                .iter()
+                .enumerate()
+                .map(|(index, window)| CandidateItem {
+                    id: format!("c{index}"),
+                    item: SelectedItem::Clip(window.clone()),
+                })
+                .collect(),
+            style.similarity_threshold,
+        ),
+        &clips,
     );
 
     let ai_candidates: Vec<AiCandidate> = photo_candidates
@@ -338,24 +414,15 @@ pub fn build_plan(request: PlanRequest) -> Result<EditPlan> {
                 zoom_in,
             }),
             SelectedItem::Clip(w) => {
-                let analysis: &ClipAnalysis = &clips[w.clip_index];
-                let source_d = analysis.item.duration;
-                let (in_point, duration) = fit_clip_window(w, source_d, clip_d, grid.as_ref());
-                if duration < 0.3 {
+                if let Some(segment) = build_clip_segment(w, &clips, clip_d, grid.as_ref(), zoom_in)
+                {
+                    segments.push(segment);
+                } else {
                     warnings.push(format!(
                         "skipping too-short highlight in {}",
-                        analysis.item.path.display()
+                        clips[w.clip_index].item.path.display()
                     ));
-                    continue;
                 }
-                segments.push(PlannedSegment {
-                    kind: PlannedKind::Clip,
-                    source: Some(analysis.item.path.clone()),
-                    in_point,
-                    duration,
-                    score: w.score,
-                    zoom_in,
-                });
             }
         }
     }
@@ -366,7 +433,30 @@ pub fn build_plan(request: PlanRequest) -> Result<EditPlan> {
     if request.duration_music {
         fit_segments_to_target(&mut segments, target, &mut warnings);
     }
+    let planned_clip_sources: HashSet<PathBuf> = segments
+        .iter()
+        .filter(|segment| segment.kind == PlannedKind::Clip)
+        .filter_map(|segment| segment.source.clone())
+        .collect();
+    let reserve_clips: Vec<PlannedSegment> = clip_candidates
+        .iter()
+        .filter_map(|candidate| {
+            let SelectedItem::Clip(window) = &candidate.item else {
+                return None;
+            };
+            let source = &clips[window.clip_index].item.path;
+            if planned_clip_sources.contains(source) {
+                return None;
+            }
+            build_clip_segment(window, &clips, clip_d, grid.as_ref(), false)
+        })
+        .collect();
     let total_duration = segments.iter().map(|s| s.duration).sum();
+    if total_duration < target {
+        warnings.push(format!(
+            "not enough unique media to reach the target duration of {target:.1}s; ending early"
+        ));
+    }
     let ai_status = if !request.ai.enabled {
         "disabled".to_string()
     } else if ai_selection.is_some() {
@@ -374,8 +464,9 @@ pub fn build_plan(request: PlanRequest) -> Result<EditPlan> {
     } else {
         format!("Mistral {} (local fallback)", request.ai.model)
     };
-    Ok(EditPlan {
+    let plan = EditPlan {
         segments,
+        reserve_clips,
         total_duration,
         ai_status,
         music: request.music,
@@ -383,6 +474,27 @@ pub fn build_plan(request: PlanRequest) -> Result<EditPlan> {
         style,
         title: request.title,
         warnings,
+    };
+    plan.validate_unique_clips()?;
+    Ok(plan)
+}
+
+fn build_clip_segment(
+    window: &ScoredWindow,
+    clips: &[ClipAnalysis],
+    wanted: f64,
+    grid: Option<&BeatGrid>,
+    zoom_in: bool,
+) -> Option<PlannedSegment> {
+    let analysis = &clips[window.clip_index];
+    let (in_point, duration) = fit_clip_window(window, analysis.item.duration, wanted, grid);
+    (duration >= 0.3).then(|| PlannedSegment {
+        kind: PlannedKind::Clip,
+        source: Some(analysis.item.path.clone()),
+        in_point,
+        duration,
+        score: window.score,
+        zoom_in,
     })
 }
 
@@ -402,27 +514,6 @@ fn fit_segments_to_target(
             segment.duration *= scale;
         }
         warnings.push("segment durations scaled to match the soundtrack length".to_string());
-    } else if total < target {
-        let remaining = target - total;
-        if segments
-            .last()
-            .map(|segment| segment.kind != PlannedKind::Clip)
-            .unwrap_or(false)
-        {
-            segments.last_mut().unwrap().duration += remaining;
-        } else {
-            let template = segments.last().unwrap().clone();
-            let mut remaining = remaining;
-            while remaining > 1e-6 {
-                let duration = remaining.min(template.duration);
-                segments.push(PlannedSegment {
-                    duration,
-                    ..template.clone()
-                });
-                remaining -= duration;
-            }
-            warnings.push("last clip window repeated to match the soundtrack length".to_string());
-        }
     }
 }
 
@@ -470,6 +561,20 @@ fn deduplicate_candidates(candidates: Vec<CandidateItem>, threshold: u32) -> Vec
         accepted.push(candidate);
     }
     accepted
+}
+
+fn deduplicate_clip_sources(
+    candidates: Vec<CandidateItem>,
+    clips: &[ClipAnalysis],
+) -> Vec<CandidateItem> {
+    let mut seen = HashSet::new();
+    candidates
+        .into_iter()
+        .filter(|candidate| match &candidate.item {
+            SelectedItem::Clip(window) => seen.insert(clips[window.clip_index].item.path.clone()),
+            SelectedItem::Photo(_) => true,
+        })
+        .collect()
 }
 
 fn deduplicate_selected(items: Vec<SelectedItem>, threshold: u32) -> Vec<SelectedItem> {
@@ -600,6 +705,10 @@ pub fn print_plan(plan: &EditPlan) {
         plan.total_duration
     );
     println!("AI        : {}", plan.ai_status);
+    println!(
+        "Reserve   : {} unique unused clips",
+        plan.reserve_clips.len()
+    );
     if let Some(g) = &plan.beat_grid {
         println!(
             "Beat grid : {:.1} BPM, period {:.3}s, offset {:.3}s (confidence {:.2})",
@@ -796,6 +905,29 @@ mod tests {
     }
 
     #[test]
+    fn clip_candidates_are_limited_to_one_window_per_source() {
+        let analyses = vec![clip_analysis("001.mp4"), clip_analysis("002.mp4")];
+        let candidates = vec![
+            CandidateItem {
+                id: "c0".to_string(),
+                item: clip_item(0, 0.0, 1, 3.0),
+            },
+            CandidateItem {
+                id: "c1".to_string(),
+                item: clip_item(0, 2.0, 100, 2.0),
+            },
+            CandidateItem {
+                id: "c2".to_string(),
+                item: clip_item(1, 0.0, 200, 1.0),
+            },
+        ];
+        let selected = deduplicate_clip_sources(candidates, &analyses);
+        assert_eq!(selected.len(), 2);
+        assert_eq!(selected[0].id, "c0");
+        assert_eq!(selected[1].id, "c2");
+    }
+
+    #[test]
     fn music_target_scales_long_plans() {
         let mut segments = vec![
             segment(PlannedKind::Photo, 2.0),
@@ -807,19 +939,20 @@ mod tests {
     }
 
     #[test]
-    fn music_target_extends_a_photo() {
+    fn music_target_does_not_extend_a_short_photo_plan() {
         let mut segments = vec![segment(PlannedKind::Photo, 2.0)];
         fit_segments_to_target(&mut segments, 5.0, &mut Vec::new());
-        assert_eq!(segments[0].duration, 5.0);
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].duration, 2.0);
     }
 
     #[test]
-    fn music_target_repeats_the_last_clip_window() {
+    fn music_target_does_not_repeat_the_last_clip_window() {
         let mut segments = vec![segment(PlannedKind::Clip, 2.0)];
         fit_segments_to_target(&mut segments, 5.0, &mut Vec::new());
-        assert_eq!(segments.len(), 3);
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].duration, 2.0);
         let total: f64 = segments.iter().map(|segment| segment.duration).sum();
-        assert!((total - 5.0).abs() < 1e-6);
-        assert_eq!(segments.last().unwrap().duration, 1.0);
+        assert_eq!(total, 2.0);
     }
 }

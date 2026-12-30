@@ -1,6 +1,7 @@
 use crate::Cli;
 use crate::media::{self, MediaKind};
-use crate::style::StyleConfig;
+use crate::plan::{EditPlan, PlannedKind, PlannedSegment};
+use crate::style::{SegmentOrder, StyleConfig};
 use anyhow::{Context, Result, bail};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Constraint, Direction, Layout};
@@ -991,7 +992,7 @@ impl Finished {
             duration_music: self.duration_music,
             chronological: self.chronological,
             title: self.title,
-            tui: false,
+            tui: true,
             config: cli.config.clone(),
             dry_run: cli.dry_run,
             jobs: cli.jobs,
@@ -1002,6 +1003,260 @@ impl Finished {
             encoder_threads: cli.encoder_threads,
         }
     }
+}
+
+pub fn review_plan(plan: EditPlan) -> Result<Option<EditPlan>> {
+    let mut terminal = ratatui::init();
+    let result = review_loop(&mut terminal, plan);
+    ratatui::restore();
+    result
+}
+
+struct ReviewApp {
+    plan: EditPlan,
+    selected: usize,
+    message: String,
+}
+
+impl ReviewApp {
+    fn new(plan: EditPlan) -> Result<Self> {
+        plan.validate_unique_clips()?;
+        Ok(Self {
+            plan,
+            selected: 0,
+            message: String::new(),
+        })
+    }
+
+    fn take_reserve(&mut self, duration: f64) -> Option<PlannedSegment> {
+        while !self.plan.reserve_clips.is_empty() {
+            let mut candidate = self.plan.reserve_clips.remove(0);
+            let duplicate = self.plan.segments.iter().any(|segment| {
+                segment.kind == PlannedKind::Clip && segment.source == candidate.source
+            });
+            candidate.duration = duration.min(candidate.duration);
+            if !duplicate && candidate.duration >= 0.3 {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
+    fn delete_selected(&mut self) -> Result<()> {
+        let Some(removed) = self.plan.segments.get(self.selected).cloned() else {
+            return Ok(());
+        };
+        if removed.kind == PlannedKind::Title {
+            self.message = "the title card cannot be replaced".to_string();
+            return Ok(());
+        }
+        let removed_name = review_segment_name(&removed);
+        self.plan.segments.remove(self.selected);
+        if let Some(replacement) = self.take_reserve(removed.duration) {
+            let replacement_name = review_segment_name(&replacement);
+            let source = replacement.source.clone();
+            let in_point = replacement.in_point;
+            let index = self.selected.min(self.plan.segments.len());
+            self.plan.segments.insert(index, replacement);
+            if self.plan.style.order == SegmentOrder::Chronological {
+                self.plan.sort_chronological();
+                self.selected = self
+                    .plan
+                    .segments
+                    .iter()
+                    .position(|segment| segment.source == source && segment.in_point == in_point)
+                    .unwrap_or(index);
+            }
+            self.message = format!("replaced {removed_name} with reserve {replacement_name}");
+        } else {
+            self.plan.warnings.push(format!(
+                "removed {removed_name}; no unique reserve clip available"
+            ));
+            self.message = format!("removed {removed_name}; reserve bank is empty");
+            self.selected = self
+                .selected
+                .min(self.plan.segments.len().saturating_sub(1));
+        }
+        self.plan.recalculate_duration();
+        self.plan.validate_unique_clips()?;
+        Ok(())
+    }
+}
+
+enum ReviewAction {
+    Continue,
+    Render,
+    Cancel,
+}
+
+fn handle_review_screen(app: &mut ReviewApp, key: KeyEvent) -> ReviewAction {
+    match key.code {
+        KeyCode::Up | KeyCode::Char('k') => {
+            app.selected = app.selected.saturating_sub(1);
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            if app.selected + 1 < app.plan.segments.len() {
+                app.selected += 1;
+            }
+        }
+        KeyCode::Delete => {
+            if let Err(err) = app.delete_selected() {
+                app.message = format!("review failed: {err:#}");
+            }
+        }
+        KeyCode::Enter => {
+            if app
+                .plan
+                .segments
+                .iter()
+                .any(|segment| segment.kind != PlannedKind::Title)
+            {
+                return ReviewAction::Render;
+            }
+            app.message = "at least one photo or clip is required".to_string();
+        }
+        KeyCode::Esc | KeyCode::Char('q') => return ReviewAction::Cancel,
+        _ => {}
+    }
+    ReviewAction::Continue
+}
+
+fn review_loop(
+    terminal: &mut ratatui::DefaultTerminal,
+    plan: EditPlan,
+) -> Result<Option<EditPlan>> {
+    let mut app = ReviewApp::new(plan)?;
+    loop {
+        terminal.draw(|frame| draw_review(frame, &app))?;
+        if !event::poll(Duration::from_millis(100))? {
+            continue;
+        }
+        let Event::Key(key) = event::read()? else {
+            continue;
+        };
+        match handle_review_screen(&mut app, key) {
+            ReviewAction::Continue => {}
+            ReviewAction::Render => {
+                app.plan.validate_unique_clips()?;
+                return Ok(Some(app.plan));
+            }
+            ReviewAction::Cancel => return Ok(None),
+        }
+    }
+}
+
+fn review_segment_name(segment: &PlannedSegment) -> String {
+    segment
+        .source
+        .as_ref()
+        .and_then(|path| path.file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "title card".to_string())
+}
+
+fn draw_review(frame: &mut ratatui::Frame, app: &ReviewApp) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(3), Constraint::Length(3)])
+        .split(frame.area());
+    let columns = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(65), Constraint::Percentage(35)])
+        .split(chunks[0]);
+    let items: Vec<ListItem> = app
+        .plan
+        .segments
+        .iter()
+        .enumerate()
+        .map(|(index, segment)| {
+            let content = format!(
+                "{:>3} {:<5} in {:>6.2}s  {:>6.2}s  {}",
+                index + 1,
+                segment.kind.label(),
+                segment.in_point,
+                segment.duration,
+                review_segment_name(segment)
+            );
+            ListItem::new(content)
+        })
+        .collect();
+    let list = List::new(items).block(Block::default().borders(Borders::ALL).title(format!(
+        "Review fragments ({}, total {:.1}s)",
+        app.plan.segments.len(),
+        app.plan.total_duration
+    )));
+    let mut state = ratatui::widgets::ListState::default();
+    state.select((!app.plan.segments.is_empty()).then_some(app.selected));
+    frame.render_stateful_widget(list, columns[0], &mut state);
+
+    let right = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(7), Constraint::Min(3)])
+        .split(columns[1]);
+    let selected = app.plan.segments.get(app.selected);
+    let details = selected
+        .map(|segment| {
+            vec![
+                Line::from(review_segment_name(segment)),
+                Line::from(
+                    segment
+                        .source
+                        .as_ref()
+                        .map(|path| path.display().to_string())
+                        .unwrap_or_else(|| "title card".to_string()),
+                ),
+                Line::from(format!(
+                    "{} | in {:.2}s | duration {:.2}s",
+                    segment.kind.label(),
+                    segment.in_point,
+                    segment.duration
+                )),
+                Line::from(format!("score {:.2}", segment.score)),
+            ]
+        })
+        .unwrap_or_else(|| vec![Line::from("no fragment selected")]);
+    frame.render_widget(
+        Paragraph::new(details).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title("Selected fragment"),
+        ),
+        right[0],
+    );
+    let reserve: Vec<ListItem> = if app.plan.reserve_clips.is_empty() {
+        vec![ListItem::new("no reserve clips available")]
+    } else {
+        app.plan
+            .reserve_clips
+            .iter()
+            .map(|segment| {
+                ListItem::new(format!(
+                    "{}  in {:.2}s  {:.2}s",
+                    review_segment_name(segment),
+                    segment.in_point,
+                    segment.duration
+                ))
+            })
+            .collect()
+    };
+    frame.render_widget(
+        List::new(reserve).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(format!("Reserve clips ({})", app.plan.reserve_clips.len())),
+        ),
+        right[1],
+    );
+    let hint = "up/down = select, Delete = remove + refill, Enter = render, q/Esc = cancel";
+    let message = if app.message.is_empty() {
+        hint.to_string()
+    } else {
+        format!("{} | {hint}", app.message)
+    };
+    frame.render_widget(
+        Paragraph::new(message).block(Block::default().borders(Borders::ALL)),
+        chunks[1],
+    );
 }
 
 fn handle_text_key(key: KeyEvent, buffer: &mut String) -> bool {
@@ -1793,6 +2048,43 @@ mod tests {
         }
     }
 
+    fn review_segment(
+        kind: PlannedKind,
+        path: &str,
+        in_point: f64,
+        duration: f64,
+    ) -> PlannedSegment {
+        PlannedSegment {
+            kind,
+            source: Some(PathBuf::from(path)),
+            in_point,
+            duration,
+            score: 1.0,
+            zoom_in: false,
+        }
+    }
+
+    fn test_edit_plan(
+        segments: Vec<PlannedSegment>,
+        reserve_clips: Vec<PlannedSegment>,
+        order: SegmentOrder,
+    ) -> EditPlan {
+        let mut style = StyleConfig::builtin("montage").unwrap();
+        style.order = order;
+        let total_duration = segments.iter().map(|segment| segment.duration).sum();
+        EditPlan {
+            segments,
+            reserve_clips,
+            total_duration,
+            music: Vec::new(),
+            beat_grid: None,
+            style,
+            title: None,
+            ai_status: "test".to_string(),
+            warnings: Vec::new(),
+        }
+    }
+
     #[test]
     fn text_options_accept_all_characters_without_triggering_shortcuts() {
         let text = "rqhjklQ RJK é'!?";
@@ -1834,6 +2126,109 @@ mod tests {
             app.message,
             "chronological order is only available for montage"
         );
+    }
+
+    #[test]
+    fn review_delete_refills_photo_with_unique_reserve_clip() {
+        let plan = test_edit_plan(
+            vec![
+                review_segment(PlannedKind::Photo, "001.jpg", 0.0, 1.0),
+                review_segment(PlannedKind::Clip, "002.mp4", 0.0, 2.0),
+            ],
+            vec![review_segment(PlannedKind::Clip, "003.mp4", 1.0, 2.5)],
+            SegmentOrder::Score,
+        );
+        let mut app = ReviewApp::new(plan).unwrap();
+        app.delete_selected().unwrap();
+        assert_eq!(app.plan.segments.len(), 2);
+        assert_eq!(app.plan.segments[0].kind, PlannedKind::Clip);
+        assert_eq!(app.plan.segments[0].source, Some(PathBuf::from("003.mp4")));
+        assert_eq!(app.plan.segments[0].duration, 1.0);
+        assert!(app.plan.reserve_clips.is_empty());
+        assert_eq!(app.plan.total_duration, 3.0);
+        app.plan.validate_unique_clips().unwrap();
+    }
+
+    #[test]
+    fn review_delete_clip_uses_reserve_without_repeating_sources() {
+        let plan = test_edit_plan(
+            vec![
+                review_segment(PlannedKind::Clip, "001.mp4", 0.0, 2.0),
+                review_segment(PlannedKind::Clip, "002.mp4", 0.0, 2.0),
+            ],
+            vec![review_segment(PlannedKind::Clip, "003.mp4", 0.0, 2.5)],
+            SegmentOrder::Score,
+        );
+        let mut app = ReviewApp::new(plan).unwrap();
+        app.delete_selected().unwrap();
+        let sources: Vec<PathBuf> = app
+            .plan
+            .segments
+            .iter()
+            .map(|segment| segment.source.clone().unwrap())
+            .collect();
+        assert_eq!(
+            sources,
+            [PathBuf::from("003.mp4"), PathBuf::from("002.mp4")]
+        );
+        app.plan.validate_unique_clips().unwrap();
+    }
+
+    #[test]
+    fn review_delete_without_reserve_leaves_plan_shorter() {
+        let plan = test_edit_plan(
+            vec![review_segment(PlannedKind::Photo, "001.jpg", 0.0, 1.0)],
+            Vec::new(),
+            SegmentOrder::Score,
+        );
+        let mut app = ReviewApp::new(plan).unwrap();
+        app.delete_selected().unwrap();
+        assert!(app.plan.segments.is_empty());
+        assert_eq!(app.plan.total_duration, 0.0);
+        assert_eq!(app.plan.warnings.len(), 1);
+        assert!(matches!(
+            handle_review_screen(&mut app, KeyEvent::from(KeyCode::Enter)),
+            ReviewAction::Continue
+        ));
+    }
+
+    #[test]
+    fn review_refill_restores_chronological_order() {
+        let plan = test_edit_plan(
+            vec![
+                review_segment(PlannedKind::Clip, "002.mp4", 0.0, 2.0),
+                review_segment(PlannedKind::Photo, "003.jpg", 0.0, 1.0),
+            ],
+            vec![review_segment(PlannedKind::Clip, "001.mp4", 0.0, 4.0)],
+            SegmentOrder::Chronological,
+        );
+        let mut app = ReviewApp::new(plan).unwrap();
+        app.selected = 1;
+        app.delete_selected().unwrap();
+        let sources: Vec<PathBuf> = app
+            .plan
+            .segments
+            .iter()
+            .map(|segment| segment.source.clone().unwrap())
+            .collect();
+        assert_eq!(
+            sources,
+            [PathBuf::from("001.mp4"), PathBuf::from("002.mp4")]
+        );
+        assert_eq!(app.selected, 0);
+    }
+
+    #[test]
+    fn review_rejects_duplicate_clip_sources() {
+        let plan = test_edit_plan(
+            vec![
+                review_segment(PlannedKind::Clip, "001.mp4", 0.0, 2.0),
+                review_segment(PlannedKind::Clip, "001.mp4", 3.0, 2.0),
+            ],
+            Vec::new(),
+            SegmentOrder::Score,
+        );
+        assert!(ReviewApp::new(plan).is_err());
     }
 
     #[test]

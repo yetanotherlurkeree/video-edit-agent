@@ -56,7 +56,7 @@ impl StyleConfig {
             max_duration: 300.0,
             default_duration: 150.0,
             photo_ratio: 0.5,
-            max_highlights_per_clip: 2,
+            max_highlights_per_clip: 1,
             window_sec: 2.0,
             window_step: 0.5,
             zoom_max: 1.12,

@@ -36,6 +36,9 @@ to stay usable on slow machines.
   Hamming distance is 6; set `SIMILARITY_THRESHOLD=0` to disable this filter.
 - Montage sequencing avoids clip–photo–clip by removing the middle photo and
   targets 55% clips / 45% photos before other constraints are applied.
+- Every source clip is used at most once. If unique media cannot fill the
+  target, the video ends early instead of extending or repeating footage.
+  Unused unique clips form a reserve bank for the pre-render review.
 - Photos are scored on sharpness and exposure, so blurry or black frames sink
   to the bottom. Landscape photos receive a 0.35 score bonus, while portrait
   and square photos remain eligible. Display rotation metadata (90°/270°) is
@@ -93,7 +96,7 @@ $ videorecap --dry-run -m ~/music/summer.flac ~/media/trips/2026-portugal
 # render a beat-matched recap (default style: montage; FLAC needs no conversion)
 $ videorecap -m ~/music/summer.flac -t "Portugal 2026" ~/media/trips/2026-portugal
 
-# concatenate two soundtracks and match their total duration
+# concatenate two soundtracks and use their total length as the target
 $ videorecap --duration-music -m ~/music/one.flac -m ~/music/two.mp3 -t "Portugal" ~/media/trips
 
 # read-only input with an explicit writable output location
@@ -148,12 +151,19 @@ Start the interface with `videorecap --tui`.
   concatenated in selection order and looped as one playlist when necessary.
   **Ctrl+Q** quits without interfering with typed characters.
 - On **Duration**, press **Enter** to toggle between fixed seconds and the total
-  soundtrack length. Music-length mode scales long plans and extends a final
-  photo/title or repeats the last clip window when more duration is needed.
+  soundtrack length as a target. Long plans are scaled down; short plans end
+  early without extending photos or repeating clips.
 - On **Style**, press **Enter** to toggle chronological ordering for `montage`.
   Changing to another style turns this option off.
 - Pressing **Enter** on **Render** first checks that the output is writable. An
   error stays visible in the TUI and prevents analysis and encoding from starting.
+- After analysis, **Review fragments** appears before encoding. Use **Up/Down**
+  to inspect the sequence and **Delete** to remove the selected photo or clip.
+  The vacancy is filled immediately with the best unused reserve clip, shortened
+  to the removed fragment's duration when needed. If the reserve bank is empty,
+  the fragment stays removed and the video becomes shorter. Chronological plans
+  are sorted again after replacement. Press **Enter** to render or **Q/Esc** to
+  cancel. The title card cannot be replaced.
 - Press **Enter** on the input screen to scan in a background worker. While the
   interface remains responsive, press **Esc** or **S** to stop the scan; **Q**
   quits the TUI.
@@ -228,9 +238,9 @@ rather than putting a key directly in the config file.
   single-job, low-memory run.
 - Keep the required 1080p output, but use `X264_PRESET=ultrafast` and the default
   `SCALE_FLAGS=fast_bilinear` in a custom style for slower CPUs.
-- The target duration is content-limited in fixed-duration mode: if the selected
-  highlights cannot fill it, the video ends earlier rather than repeating shots.
-  Music-length mode instead fits the plan to the total soundtrack duration.
+- The target duration is content-limited: if the selected unique highlights
+  cannot fill it, the video ends earlier rather than extending or repeating
+  shots. This applies to fixed-duration and music-length modes.
 
 ### Styles
 
@@ -245,7 +255,8 @@ specific keys: `PHOTO_BEATS`, `CLIP_BEATS` (segment lengths in beats),
 `SCALE_FLAGS` (`fast_bilinear`, `bilinear`, `bicubic`, or `lanczos`). `W` and `H`
 may be present for compatibility but must remain `1920` and `1080`.
 Pass a style with `-s name` (found in `./styles` or next to the binary) or
-`-s path/to/file.conf`.
+`-s path/to/file.conf`. `MAX_HIGHLIGHTS_PER_CLIP` remains accepted for
+compatibility, but selection is always capped at one segment per source clip.
 
 ---
 
