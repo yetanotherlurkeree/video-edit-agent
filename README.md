@@ -100,7 +100,31 @@ inside the input directory by default, so read-only inputs are supported. Use
 `-o /writable/path/recap.mp4` to choose another destination. Output is **always
 1920×1080 H.264 + AAC in an `.mp4` container** with `+faststart`. Other output
 resolutions and container extensions are rejected, and the encoded file is
-verified with ffprobe.
+verified with ffprobe. Before a non-dry-run render, the destination is checked
+for writability **before media probing or encoding starts**. The check preserves
+existing files and removes its temporary write probe afterwards.
+
+### TUI: browsers, scan cancellation, and progress
+
+Start the interface with `videorecap --tui`.
+
+- Press **F2** on the input screen to browse for media. Use **Up/Down** to move,
+  **Enter** to open a directory or add a file, **A** to add the current directory,
+  and **Esc** to return. Reopen the browser to add more locations.
+- On the options screen, select **Output** and press **F2** to browse for an
+  output directory. **Enter** opens a directory and **A** selects it while
+  preserving the MP4 filename.
+- Pressing **Enter** on **Render** first checks that the output is writable. An
+  error stays visible in the TUI and prevents analysis and encoding from starting.
+- Press **Enter** on the input screen to scan in a background worker. While the
+  interface remains responsive, press **Esc** or **S** to stop the scan; **Q**
+  quits the TUI.
+- Probing, analysis, and rendering show completed/total counts, percentages,
+  elapsed time, and an estimated ETA. Directory scanning shows directory/file
+  counts because its total is not known in advance. ETA is an estimate based on
+  the current average speed.
+- Manually entered paths can be separated by spaces. Quote paths containing
+  spaces, for example `'/media/my photos' "/media/my videos"`.
 
 ### FLAC, GoPro, and 4K inputs
 

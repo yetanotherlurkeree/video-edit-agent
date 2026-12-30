@@ -137,7 +137,19 @@ pub fn build_plan(request: PlanRequest) -> Result<EditPlan> {
         request.items.len(),
         request.jobs
     );
-    let (clips, mut photos) = analyze_items(&request.items, &style, request.jobs);
+    let started = std::time::Instant::now();
+    let mut last_update = std::time::Instant::now();
+    let (clips, mut photos) =
+        analyze_items(&request.items, &style, request.jobs, |completed, total| {
+            if completed == total || last_update.elapsed() >= std::time::Duration::from_millis(200)
+            {
+                eprintln!(
+                    "analysing {}",
+                    crate::progress_status(completed, total, started)
+                );
+                last_update = std::time::Instant::now();
+            }
+        });
     if clips.is_empty() && photos.is_empty() {
         bail!("nothing usable: all media failed analysis");
     }

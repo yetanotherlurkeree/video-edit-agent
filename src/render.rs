@@ -1,6 +1,7 @@
 use crate::plan::{EditPlan, PlannedKind, PlannedSegment};
 use crate::style::{OUTPUT_HEIGHT, OUTPUT_WIDTH, StyleConfig};
 use anyhow::{Context, Result, bail};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -79,6 +80,55 @@ pub(crate) fn validate_output_file(out: &Path) -> Result<()> {
     Ok(())
 }
 
+pub fn validate_output_destination(out: &Path) -> Result<()> {
+    validate_output_file(out)?;
+    if out.exists() {
+        if !out.is_file() {
+            bail!("output exists but is not a file: {}", out.display());
+        }
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(out)
+            .with_context(|| format!("output file is not writable: {}", out.display()))?;
+        return Ok(());
+    }
+    let parent = out
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let existing = parent
+        .ancestors()
+        .find(|ancestor| ancestor.exists())
+        .unwrap_or(Path::new("."));
+    if !existing.is_dir() {
+        bail!("output parent is not a directory: {}", parent.display());
+    }
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let probe = existing.join(format!(
+        ".videorecap-write-test-{}-{unique}.tmp",
+        std::process::id()
+    ));
+    let mut created = false;
+    let result = (|| -> Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)
+            .with_context(|| format!("output destination is not writable: {}", out.display()))?;
+        created = true;
+        file.write_all(b"ok")
+            .with_context(|| format!("output destination is not writable: {}", out.display()))?;
+        Ok(())
+    })();
+    if created {
+        let _ = std::fs::remove_file(&probe);
+    }
+    result
+}
+
 fn verify_output(out: &Path) -> Result<()> {
     let probe = crate::media::probe_media(out)
         .with_context(|| format!("verifying output {}", out.display()))?;
@@ -97,7 +147,7 @@ fn verify_output(out: &Path) -> Result<()> {
 pub fn render_plan(plan: &EditPlan, out: &Path, options: &RenderOptions) -> Result<()> {
     let style = &plan.style;
     style.validate_output()?;
-    validate_output_file(out)?;
+    validate_output_destination(out)?;
     let work = WorkDir::new(options.keep_work)?;
     let total = plan.segments.len();
     let next = AtomicUsize::new(0);
@@ -105,6 +155,7 @@ pub fn render_plan(plan: &EditPlan, out: &Path, options: &RenderOptions) -> Resu
     let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let segments = &plan.segments;
     let work_path = work.path.clone();
+    let started = std::time::Instant::now();
 
     eprintln!(
         "rendering {total} segments with {} job(s)...",
@@ -138,7 +189,11 @@ pub fn render_plan(plan: &EditPlan, out: &Path, options: &RenderOptions) -> Resu
                             .push(format!("{}: {err:#}", segment_source_label(segment)));
                     }
                     let finished = done.fetch_add(1, Ordering::SeqCst) + 1;
-                    eprintln!("  [{finished}/{total}] {}", segment_source_label(segment));
+                    eprintln!(
+                        "  [{}] {}",
+                        crate::progress_status(finished, total, started),
+                        segment_source_label(segment)
+                    );
                 }
             });
         }
@@ -539,5 +594,28 @@ mod tests {
         assert!(validate_output_file(Path::new("recap.MP4")).is_ok());
         assert!(validate_output_file(Path::new("recap.mkv")).is_err());
         assert!(validate_output_file(Path::new("recap")).is_err());
+    }
+
+    #[test]
+    fn output_destination_probe_cleans_up_and_preserves_existing_files() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "videorecap-output-test-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let nested = root.join("nested/recap.mp4");
+        validate_output_destination(&nested).unwrap();
+        assert!(!nested.parent().unwrap().exists());
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+
+        let existing = root.join("existing.mp4");
+        std::fs::write(&existing, b"original").unwrap();
+        validate_output_destination(&existing).unwrap();
+        assert_eq!(std::fs::read(&existing).unwrap(), b"original");
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -319,13 +319,18 @@ pub fn select_highlight_windows(
     chosen
 }
 
-pub fn analyze_items(
+pub fn analyze_items<F>(
     items: &[MediaItem],
     style: &StyleConfig,
     jobs: usize,
-) -> (Vec<ClipAnalysis>, Vec<PhotoAnalysis>) {
+    mut progress: F,
+) -> (Vec<ClipAnalysis>, Vec<PhotoAnalysis>)
+where
+    F: FnMut(usize, usize),
+{
     let mut clips = Vec::new();
     let mut photos = Vec::new();
+    let mut completed = 0;
     for chunk in items.chunks(jobs.max(1)) {
         let results: Vec<_> = std::thread::scope(|scope| {
             let handles: Vec<_> = chunk
@@ -345,6 +350,8 @@ pub fn analyze_items(
                 Ok(AnalysisResult::Photo(p)) => photos.push(p),
                 Err(err) => eprintln!("WARN: analysis failed for {}: {err:#}", item.path.display()),
             }
+            completed += 1;
+            progress(completed, items.len());
         }
     }
     clips.sort_by(|a, b| a.item.path.cmp(&b.item.path));
