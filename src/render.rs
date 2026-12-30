@@ -145,6 +145,7 @@ fn verify_output(out: &Path) -> Result<()> {
 }
 
 pub fn render_plan(plan: &EditPlan, out: &Path, options: &RenderOptions) -> Result<()> {
+    plan.validate_unique_clips()?;
     let style = &plan.style;
     style.validate_output()?;
     validate_output_destination(out)?;
